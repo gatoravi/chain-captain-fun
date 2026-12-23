@@ -1,4 +1,4 @@
-// KidGames for M5Stack Chain Captain: launcher with Tilt Maze, Star Catcher, Road Racer, Sky Flyer and Echo.
+// KidGames for M5Stack Chain Captain: launcher with Tilt Maze, Star Catcher, Road Racer, Sky Flyer, Echo and TV Remote.
 // Buttons (as printed on the case): OK (G1) = select, PREV (G4) / NEXT (G5) = choose / option.
 // Hold PREV+NEXT together: in a game = back to menu, on the launcher = sleep. 2 min idle on battery = sleep.
 // Any front button wakes it. The red button is NOT used by this code: on the Captain, holding it
@@ -6,6 +6,8 @@
 #include <M5Unified.h>
 #include <Preferences.h>
 #include "sounds.h"
+#include <driver/rmt_tx.h>
+#include <driver/rmt_rx.h>
 
 // M5Unified maps G1->BtnA, G4->BtnB, G5->BtnC on the Chain Captain.
 #define BtnOk   M5.BtnA
@@ -23,6 +25,16 @@ static void readAccel(float &x, float &y, float &z) {
 }
 
 #include <driver/rtc_io.h>
+
+// IR LED + receiver supply (M5IOE1 GPIO2). Off whenever the TV Remote isn't open, to save battery.
+static void irPower(bool on) {
+  auto &ioe = M5.getIOExpander(0);
+  ioe.setHighImpedance(1 /* M5IOE1 GPIO2 */, false);
+  ioe.setDirection(1 /* M5IOE1 GPIO2 */, true);
+  ioe.digitalWrite(1 /* M5IOE1 GPIO2 */, on);
+  if (on) delay(10);
+}
+
 
 static const uint32_t IDLE_SLEEP_MS = 120000;  // 2 minutes with no buttons and no movement
 static const uint32_t OFF_AFTER_SLEEP_MIN = 20;   // asleep this long = power off completely
@@ -45,6 +57,7 @@ static void goSleep() {
   M5.Speaker.tone(660, 80); delay(100); M5.Speaker.tone(440, 160); delay(1200);
   // must be released first, or the held button would wake it straight away
   do { M5.update(); delay(10); } while (BtnPrev.isPressed() || BtnOk.isPressed() || BtnNext.isPressed());
+  irPower(false);
   M5.Mic.end();
   M5.Speaker.end();
   M5.Display.setBrightness(0);
@@ -1000,6 +1013,180 @@ static void runEcho() {
   waitRelease();
 }
 
+// ---------- TV Remote (learns codes from any IR remote, replays them) ----------
+// IR LED on G48, XL-IRM0038D receiver on G47 (active low, so the RMT input is inverted), both powered
+// through M5IOE1 GPIO2 (pins from the factory UserDemo, main/hal/hal_ir.cpp). Codes are stored raw
+// (alternating mark/space microseconds), so any TV protocol works. OK = Power, ◀ = Vol -, ▶ = Vol +.
+static rmt_channel_handle_t irTx = nullptr, irRx = nullptr;
+static rmt_encoder_handle_t irEnc = nullptr;
+static rmt_symbol_word_t irRxBuf[128];
+static volatile size_t irRxCount = 0;
+static volatile bool irRxDone = false;
+static const int IR_MAX_PULSES = 240;
+static const char *const IR_KEYS[3] = {"ir_pwr", "ir_vdn", "ir_vup"};
+static const char *const IR_NAMES[3] = {"Power", "Volume -", "Volume +"};
+
+static bool irRxCallback(rmt_channel_handle_t, const rmt_rx_done_event_data_t *e, void *) {
+  irRxCount = e->num_symbols; irRxDone = true; return false;
+}
+
+static bool irBegin() {
+  irPower(true);
+  if (!irTx) {
+    rmt_tx_channel_config_t c = {};
+    c.gpio_num = GPIO_NUM_48; c.clk_src = RMT_CLK_SRC_DEFAULT; c.resolution_hz = 1000000;
+    c.mem_block_symbols = 64; c.trans_queue_depth = 2;
+    if (rmt_new_tx_channel(&c, &irTx) != ESP_OK) { irTx = nullptr; return false; }
+    rmt_carrier_config_t cc = {}; cc.frequency_hz = 38000; cc.duty_cycle = 0.33f;
+    rmt_apply_carrier(irTx, &cc);
+    rmt_copy_encoder_config_t ec = {};
+    rmt_new_copy_encoder(&ec, &irEnc);
+    rmt_enable(irTx);
+  }
+  if (!irRx) {
+    rmt_rx_channel_config_t c = {};
+    c.gpio_num = GPIO_NUM_47; c.clk_src = RMT_CLK_SRC_DEFAULT; c.resolution_hz = 1000000;
+    c.mem_block_symbols = 64; c.flags.invert_in = true;
+    if (rmt_new_rx_channel(&c, &irRx) != ESP_OK) { irRx = nullptr; return false; }
+    rmt_rx_event_callbacks_t cb = {}; cb.on_recv_done = irRxCallback;
+    rmt_rx_register_event_callbacks(irRx, &cb, nullptr);
+    rmt_enable(irRx);
+  }
+  return true;
+}
+static void irEnd() {
+  if (irRx) { rmt_disable(irRx); rmt_del_channel(irRx); irRx = nullptr; }
+  if (irTx) { rmt_disable(irTx); rmt_del_channel(irTx); irTx = nullptr; }
+  if (irEnc) { rmt_del_encoder(irEnc); irEnc = nullptr; }
+  irPower(false);
+}
+
+// Waits up to timeoutMs for one remote press; fills pulses (mark first). Returns the count, 0 on failure.
+static int irLearn(uint16_t *pulses, uint32_t timeoutMs) {
+  rmt_receive_config_t rc = {}; rc.signal_range_min_ns = 1250; rc.signal_range_max_ns = 12000000;
+  uint32_t t0 = millis();
+  while (millis() - t0 < timeoutMs) {
+    irRxDone = false;
+    if (rmt_receive(irRx, irRxBuf, sizeof irRxBuf, &rc) != ESP_OK) return 0;
+    while (!irRxDone && millis() - t0 < timeoutMs) {
+      M5.update();
+      if (comboHeld()) { rmt_disable(irRx); rmt_enable(irRx); return 0; }
+      delay(5);
+    }
+    if (!irRxDone) { rmt_disable(irRx); rmt_enable(irRx); return 0; }
+    int n = 0;
+    for (size_t i = 0; i < irRxCount && n < IR_MAX_PULSES; i++) {
+      const rmt_symbol_word_t &s = irRxBuf[i];
+      uint16_t d[2] = {(uint16_t)s.duration0, (uint16_t)s.duration1};
+      bool lv[2] = {s.level0 != 0, s.level1 != 0};
+      for (int h = 0; h < 2 && n < IR_MAX_PULSES; h++) {
+        if (!d[h]) continue;
+        bool mark = (n % 2) == 0;                 // even index = mark (carrier on)
+        if (n == 0 && !lv[h]) continue;           // skip a leading space
+        if (lv[h] == mark) pulses[n++] = d[h];
+        else if (n) pulses[n - 1] += d[h];        // same level twice: merge
+      }
+    }
+    if (n % 2 == 0 && n) n--;                     // end on a mark
+    if (n >= 7) return n;                         // real remotes send dozens; ignore glitches
+  }
+  return 0;
+}
+
+static bool irSend(const uint16_t *pulses, int n) {
+  if (!irTx || n < 1) return false;
+  rmt_symbol_word_t syms[IR_MAX_PULSES / 2 + 1];
+  int k = 0;
+  for (int i = 0; i < n; i += 2) {
+    syms[k].level0 = 1; syms[k].duration0 = pulses[i];
+    syms[k].level1 = 0; syms[k].duration1 = (i + 1 < n) ? pulses[i + 1] : 1000;
+    k++;
+  }
+  rmt_transmit_config_t tc = {}; tc.loop_count = 0;
+  if (rmt_transmit(irTx, irEnc, syms, k * sizeof(rmt_symbol_word_t), &tc) != ESP_OK) return false;
+  return rmt_tx_wait_all_done(irTx, 300) == ESP_OK;
+}
+
+static void drawTvRemote(const bool *learned, const char *msg, uint16_t msgColor) {
+  canvas.fillScreen((uint32_t)0x1B1F3B);
+  canvas.setTextDatum(top_center);
+  canvas.setFont(&fonts::FreeSansBold12pt7b);
+  canvas.setTextColor(TFT_WHITE);
+  canvas.drawString("TV Remote", W / 2, 8);
+  const char *btn[3] = {"OK", "<", ">"};
+  for (int i = 0; i < 3; i++) {
+    int y = 44 + i * 44;
+    canvas.fillSmoothRoundRect(14, y, W - 28, 38, 10, learned[i] ? (uint32_t)0x2E7D32 : (uint32_t)0x4A4F6A);
+    canvas.setTextDatum(middle_left);
+    canvas.setFont(&fonts::FreeSansBold12pt7b);
+    canvas.drawString(btn[i], 26, y + 19);
+    canvas.drawString(IR_NAMES[i], 72, y + 19);
+    canvas.setTextDatum(middle_right);
+    canvas.setFont(&fonts::FreeSans9pt7b);
+    canvas.drawString(learned[i] ? "ready" : "not set", W - 24, y + 19);
+  }
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::FreeSans9pt7b);
+  canvas.setTextColor(msgColor);
+  canvas.drawString(msg, W / 2, 190);
+  canvas.setTextColor(TFT_WHITE);
+  canvas.setFont(&fonts::Font0);
+  canvas.setTextDatum(bottom_center);
+  canvas.drawString("press: send   hold 2s: learn   hold < + >: exit", W / 2, H - 4);
+  canvas.pushSprite(0, 0);
+}
+
+static void runTvRemote() {
+  Preferences prefs;
+  prefs.begin("kidgames");
+  static uint16_t codes[3][IR_MAX_PULSES];
+  int lens[3]; bool learned[3];
+  for (int i = 0; i < 3; i++) {
+    lens[i] = prefs.getBytes(IR_KEYS[i], codes[i], sizeof codes[i]) / 2;
+    learned[i] = lens[i] > 0;
+  }
+  waitRelease();
+  bool ok = irBegin();
+  drawTvRemote(learned, ok ? (learned[0] ? "Point me at the TV" : "Hold OK 2 s to teach Power") : "IR not available", TFT_WHITE);
+  bool longDone[3] = {false, false, false};
+  while (true) {
+    M5.update();
+    if (holdBack()) break;
+    m5::Button_Class *b[3] = {&BtnOk, &BtnPrev, &BtnNext};
+    for (int i = 0; i < 3 && ok; i++) {
+      bool others = b[(i + 1) % 3]->isPressed() || b[(i + 2) % 3]->isPressed();
+      if (b[i]->pressedFor(2000) && !others && !longDone[i]) {      // learn
+        longDone[i] = true;
+        beep(880, 60);
+        drawTvRemote(learned, (String("Point remote at me, press ") + IR_NAMES[i]).c_str(), TFT_YELLOW);
+        waitRelease();
+        int n = irLearn(codes[i], 10000);
+        if (n) {
+          lens[i] = n; learned[i] = true;
+          prefs.putBytes(IR_KEYS[i], codes[i], n * 2);
+          beep(1319, 60); delay(40); beep(1760, 90);
+          drawTvRemote(learned, (String("Learned ") + IR_NAMES[i] + "!").c_str(), TFT_GREEN);
+        } else {
+          beep(220, 200);
+          drawTvRemote(learned, "Didn't catch it - try again", TFT_ORANGE);
+        }
+      }
+      if (b[i]->wasReleased()) {
+        if (longDone[i]) { longDone[i] = false; continue; }
+        if (others) continue;                                       // part of the exit combo
+        if (!learned[i]) { drawTvRemote(learned, (String("Hold 2 s to teach ") + IR_NAMES[i]).c_str(), TFT_ORANGE); continue; }
+        bool sent = irSend(codes[i], lens[i]);
+        beep(sent ? 1046 : 220, 50);
+        drawTvRemote(learned, sent ? (String("Sent ") + IR_NAMES[i]).c_str() : "Send failed", sent ? TFT_GREEN : TFT_ORANGE);
+      }
+    }
+    delay(10);
+  }
+  irEnd();
+  prefs.end();
+  waitRelease();
+}
+
 // ---------- Menu (styled after the factory launcher: carousel of big tiles) ----------
 // Layout and colours copied from M5Chain-Captain-UserDemo main/apps/app_launcher/view/view.cpp
 static const uint32_t BG_COLOR = 0xCBDEEE, PANEL_COLOR = 0x6C7FA2, TILE_COLOR = 0xF4F4F5;
@@ -1054,6 +1241,15 @@ static void iconPlane(int x, int y) {
   drawPlane(x + 50, y + 64, -0.25f, 0.2f, false, false);
 }
 
+static void iconTv(int x, int y) {
+  canvas.fillSmoothRoundRect(x + 8, y + 16, 84, 56, 8, (uint32_t)0x2B2F45);
+  canvas.fillSmoothRoundRect(x + 14, y + 22, 72, 44, 4, (uint32_t)0x5BB4F0);
+  canvas.fillRect(x + 44, y + 72, 12, 8, (uint32_t)0x2B2F45);
+  canvas.fillRect(x + 32, y + 80, 36, 5, (uint32_t)0x2B2F45);
+  canvas.drawArc(x + 50, y + 45, 13, 10, 300, 240, TFT_WHITE);
+  canvas.fillRect(x + 48, y + 28, 5, 16, TFT_WHITE);
+}
+
 struct Game { const char *name; uint32_t theme; void (*icon)(int, int); void (*run)(); };
 static const Game games[] = {
   {"Tilt Maze", 0x9DB4F0, iconMaze, runMaze},
@@ -1061,6 +1257,7 @@ static const Game games[] = {
   {"Road Racer", 0xF5C38B, iconRace, runRace},
   {"Sky Flyer", 0x9ED8F5, iconPlane, runPlane},
   {"Echo", 0xD3B4EC, iconEcho, runEcho},
+  {"TV Remote", 0xB8C4D6, iconTv, runTvRemote},
 };
 static const int NGAMES = sizeof games / sizeof games[0];
 

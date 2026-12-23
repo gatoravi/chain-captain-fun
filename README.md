@@ -1,6 +1,5 @@
 # Chain Captain Fun
 
-
 Arduino firmware with games and toys for kids on the [M5Stack Chain Captain](https://docs.m5stack.com/en/chain/Chain_Captain)
 (ESP32-S3, 16 MB flash, 8 MB PSRAM, 240×240 LCD, BMI270 IMU, ES8311 audio).
 
@@ -15,6 +14,7 @@ The launcher is a carousel styled after the factory UI. ◀/▶ choose, OK start
 | Road Racer | Pseudo-3D road with analog tilt steering, traffic and stars; OK honks |
 | Sky Flyer | Take off from a runway and fly over a cartoon map of New York: tilt to bank, tilt back/forward to pitch the nose up/down, hold OK to boost. Fly through rings, dodge birds, don't hit the ground |
 | Echo | Record 3 s and play it back in 5 voices: Normal, Chipmunk, Monster, Giant, Backwards |
+| TV Remote | Learns buttons from your TV's remote (hold a button 2 s, then press the real remote at it) and sends them: OK = Power, ◀/▶ = Volume |
 
 **Controls:** hold ◀+▶ to leave a game; on the launcher, ◀+▶ means sleep. After 2 minutes idle on battery it
 deep-sleeps; any front button wakes it. After 20 minutes asleep it powers off completely (deep sleep
