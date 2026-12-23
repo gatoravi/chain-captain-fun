@@ -12,7 +12,7 @@ The launcher is a carousel styled after the factory UI. ◀/▶ choose, OK start
 | Tilt Maze | Tilt to roll a ball through random mazes that grow each level |
 | Star Catcher | Tilt to catch stars and dodge rocks; high score kept in NVS |
 | Road Racer | Pseudo-3D road with analog tilt steering, traffic and stars; OK honks |
-| Sky Flyer | Fly a plane: tilt left/right to steer, forward to dive, back to climb; fly through rings, dodge birds |
+| Sky Flyer | Take off from a runway and fly over a cartoon map of New York: tilt to bank, tilt back/forward to pitch the nose up/down, hold OK to boost. Fly through rings, dodge birds, don't hit the ground |
 | Echo | Record 3 s and play it back in 5 voices: Normal, Chipmunk, Monster, Giant, Backwards |
 
 **Controls:** hold ◀+▶ to leave a game; on the launcher, ◀+▶ means sleep. After 2 minutes idle on battery it
@@ -55,3 +55,9 @@ to wake it, or double-press red (off) then single-press (on).
 
 `build.sh` selects the `app3M_fat9M_16MB` partition scheme and overrides `build.flash_size=16MB`, because the
 board definition defaults to 4 MB with a 1.25 MB app partition, and the Captain has 16 MB.
+
+## Sounds
+
+The Sky Flyer engine is a real propeller recording (credits in `sounds/CREDITS.md`). To add or change a
+recorded sound, put the file in `sounds/`, list it in `sounds/make_sounds.py`, and run
+`python3 sounds/make_sounds.py` to regenerate `KidGames/sounds.h`. Other sounds are synthesised in code.
