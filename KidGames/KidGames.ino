@@ -475,7 +475,7 @@ static void runRace() {
 // Rendering: every ground pixel is un-rolled, projected to a ground distance z, and looked up in a 512x512
 // map texture in PSRAM (mode-7 style), written straight into the sprite buffer.
 static const float FLY_FAR = 16.0f, CAM_UP = 0.35f, PLANE_Z = 1.1f;
-static const float GROUND_H = 0.15f, CEILING = 6.0f, CLOUD_LO = 3.0f, CLOUD_HI = 3.6f;
+static const float GROUND_H = 0.15f, CEILING = 7.0f, CLOUD_LO = 2.4f, CLOUD_HI = 2.9f;  // cloud deck ~2,400-2,900 ft
 static const float PITCH_SIGN = -1.0f;    // +1 made tilting back dive on the device (reported 2026-12-22)
 static const float RWY_U = 5.95f, RWY_V0 = 23.5f, RWY_V1 = 32.5f, RWY_HALF = 0.35f;  // the runway
 static const float U_SPAN = 32.0f, V_SPAN = 40.0f;  // map covers u -16..16, v 0..40, then repeats
@@ -577,6 +577,32 @@ static void buildNycMap() {
     }
 }
 
+// Cloud deck pattern: 64x64 cells of 0.25 units (tiles every 16), soft blobs from smoothed value noise.
+static uint8_t cloudTex[64 * 64];
+static void buildClouds() {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  float g[8][8];
+  uint32_t r = 777;
+  for (auto &row : g) for (float &c : row) { r = r * 1103515245 + 12345; c = (r >> 16 & 1023) / 1023.0f; }
+  for (int y = 0; y < 64; y++)
+    for (int x = 0; x < 64; x++) {
+      float fx = x / 8.0f, fy = y / 8.0f;
+      int i = (int)fx, j = (int)fy;
+      float tx = fx - i, ty = fy - j;
+      tx = tx * tx * (3 - 2 * tx); ty = ty * ty * (3 - 2 * ty);
+      float v = (g[j & 7][i & 7] * (1 - tx) + g[j & 7][(i + 1) & 7] * tx) * (1 - ty) +
+                (g[(j + 1) & 7][i & 7] * (1 - tx) + g[(j + 1) & 7][(i + 1) & 7] * tx) * ty;
+      r = r * 1103515245 + 12345;
+      v += ((r >> 16 & 255) / 255.0f - 0.5f) * 0.12f;   // ragged edges
+      cloudTex[y * 64 + x] = v > 0.52f;
+    }
+}
+static inline bool cloudAt(float u, float v) {
+  return cloudTex[(((int)(v * 4 + 16384)) & 63) * 64 + (((int)(u * 4 + 16384)) & 63)];
+}
+
 static float wrapU(float u) { return u - U_SPAN * floorf((u + U_SPAN / 2) / U_SPAN); }
 static float wrapV(float v) { return v - V_SPAN * floorf(v / V_SPAN); }
 static float deltaU(float d) { return d - U_SPAN * roundf(d / U_SPAN); }
@@ -669,6 +695,7 @@ static void runPlane() {
   prefs.begin("kidgames");
   int best = prefs.getInt("fly_best", 0);
   buildNycMap();
+  buildClouds();
   initFlySounds();
   waitRelease();
   auto rnd = [](float a, float b) { return a + (b - a) * (esp_random() % 1000) / 1000.0f; };
@@ -680,7 +707,7 @@ static void runPlane() {
     float ringX = 0, ringH = 1.2f;
     int lives = 3, bonus = 0, rings = 0, landings = 0;
     int phase = 0;                                    // 0 = takeoff roll, 1 = flying, 2 = landed, rolling out
-    uint32_t hurtUntil = 0, start = millis(), readySince = 0, lastWarn = 0, stoppedAt = 0, msgUntil = 0;
+    uint32_t hurtUntil = 0, start = millis(), readySince = 0, lastWarn = 0, stoppedAt = 0, msgUntil = 0, puffUntil = 0;
     const char *msg = nullptr;
     const int NO = 10;
     FlyObj obj[NO];
@@ -785,7 +812,7 @@ static void runPlane() {
       float engine = phase == 1 ? 0.75f + speed * 0.28f + (boost ? 0.2f : 0) + climb * 0.08f - (ph > CEILING - 0.6f ? 0.12f : 0)
                                 : 0.5f + speed * 0.5f;
       feedEngine(engine);
-      feedWind(phase == 1 ? (-climb - 0.3f) * speed * 0.8f + (boost ? 0.25f : 0) + ph / CEILING * 0.35f + fog * 0.5f : 0);
+      feedWind(phase == 1 ? (-climb - 0.3f) * speed * 0.8f + (boost ? 0.25f : 0) + ph / CEILING * 0.35f + fog * 0.5f + (millis() < puffUntil ? 0.6f : 0) : 0);
       bool lowWarn = phase == 1 && ph < 0.45f && !overAirport;
       if (lowWarn && millis() - lastWarn > 350) { beep(1200, 50); lastWarn = millis(); }
       if (phase == 1 && overAirport && ph < 0.8f && !hint) hint = "Landing... gently!";
@@ -809,13 +836,15 @@ static void runPlane() {
             o.done = true; lives--; hurtUntil = millis() + 1200; beep(110, 300);
           }
         }
+        if (o.kind == 3 && phase == 1 && fabsf(zf - PLANE_Z) < 0.5f && dx < 0.8f && dh < 0.35f && millis() > puffUntil + 400)
+          puffUntil = millis() + 250;                 // flew through a cloud puff: white flash + whoosh
         bool gone = o.kind == 3 ? (du * du + dv * dv > 20 * 20) : (zf < 0.6f || zf > FLY_FAR + 14 || dx > 14);
         if (gone && phase != 0) {
           if (o.kind == 0) {        // rings follow a gentle path ahead of you
             ringX = constrain(ringX + rnd(-0.7f, 0.7f), -1.2f, 1.2f);
-            ringH = constrain(ringH + rnd(-0.6f, 0.6f), 0.5f, 4.2f);
+            ringH = constrain(ringH + rnd(-0.6f, 0.6f), 0.5f, 5.0f);
             float z = max(FLY_FAR, farRing + 4.5f); spawn(o, z, ringX); o.h = ringH; farRing = z;
-          } else if (o.kind == 1) { spawn(o, FLY_FAR + rnd(0, 8), rnd(-1.2f, 1.2f)); o.h = rnd(0.5f, 4.5f); }
+          } else if (o.kind == 1) { spawn(o, FLY_FAR + rnd(0, 8), rnd(-1.2f, 1.2f)); o.h = rnd(0.5f, 5.5f); }
           else if (o.kind == 2) { spawn(o, FLY_FAR + rnd(0, 10), rnd(-1.5f, 1.5f)); o.h = rnd(0.4f, 2.5f); }
           else { spawn(o, rnd(10, 18), rnd(-12, 12)); o.h = rnd(CLOUD_LO, CLOUD_HI); }
         }
@@ -835,14 +864,36 @@ static void runPlane() {
         skyLut[i] = __builtin_bswap16(lgfx::color565(r, g, b));
       }
       uint16_t hazeC = __builtin_bswap16(lgfx::color565(180, 205, 232));
+      uint16_t cloudTop = 0xFFFF, cloudUnder = __builtin_bswap16(lgfx::color565(196, 202, 214)),
+               cloudFar = __builtin_bswap16(lgfx::color565(214, 224, 240));
+      bool belowDeck = camH < CLOUD_LO - 0.05f, aboveDeck = camH > CLOUD_HI + 0.05f;
+      float hcl = CLOUD_LO - camH, topRatio = (camH - CLOUD_HI) / camH, zCloudMax = z3 * 1.3f;
       uint16_t *fb = (uint16_t *)canvas.getBuffer();
       for (int y = 0; y < H; y++) {
         float xp = -cx * cr + (y - cy) * sr, yp = cx * sr + (y - cy) * cr + cy;  // un-rolled coords at x = 0
         uint16_t *row = fb + y * W;
         for (int x = 0; x < W; x++, xp += cr, yp -= sr) {
           float dy = yp - hy;
-          if (dy < 0.5f) { int i = (int)yp + 160; row[x] = skyLut[i < 0 ? 0 : i > 399 ? 399 : i]; continue; }
+          if (dy < 0.5f) {
+            int i = (int)yp + 160;
+            uint16_t c = skyLut[i < 0 ? 0 : i > 399 ? 399 : i];
+            if (belowDeck && dy < -0.5f) {                                 // cloud ceiling overhead
+              float zc = hcl * k / -dy;
+              if (zc < zCloudMax) {
+                float lat = xp * zc * invk;
+                if (cloudAt(pu + fu * zc + ru * lat, pv + fv * zc + rv * lat)) c = zc > z2 ? cloudFar : cloudUnder;
+              }
+            }
+            row[x] = c; continue;
+          }
           float z = camHk / dy;
+          if (aboveDeck) {                                                 // sea of clouds below you
+            float zc = z * topRatio;
+            if (zc < zCloudMax) {
+              float lat = xp * zc * invk;
+              if (cloudAt(pu + fu * zc + ru * lat, pv + fv * zc + rv * lat)) { row[x] = zc > z2 ? cloudFar : cloudTop; continue; }
+            }
+          }
           if (z > z3) { row[x] = hazeC; continue; }
           float lat = xp * z * invk;
           float u = pu + fu * z + ru * lat, v = pv + fv * z + rv * lat;
@@ -884,6 +935,7 @@ static void runPlane() {
           canvas.fillCircle(sx, sy - r / 2, r + r / 3, TFT_WHITE);
         }
       }
+      if (millis() < puffUntil) fog = 1;                                      // inside a cloud puff
       if (fog > 0.15f) {                                                      // inside the cloud layer
         int stepY = fog > 0.75f ? 1 : fog > 0.45f ? 2 : 3;
         for (int y = (millis() / 40) % stepY; y < H; y += stepY) canvas.drawFastHLine(0, y, W, TFT_WHITE);
