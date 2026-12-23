@@ -1,4 +1,4 @@
-// KidGames for M5Stack Chain Captain: launcher with Shake Dice, Tilt Maze, Star Catcher, Road Racer and Echo.
+// KidGames for M5Stack Chain Captain: launcher with Tilt Maze, Star Catcher, Road Racer and Echo.
 // Buttons (as printed on the case): OK (G1) = select, PREV (G4) / NEXT (G5) = choose / option.
 // Hold PREV+NEXT together: in a game = back to menu, on the launcher = sleep. 2 min idle on battery = sleep.
 // Any front button wakes it. The red button is NOT used by this code: on the Captain, holding it
@@ -73,71 +73,6 @@ static bool holdBack() {
 
 static void waitRelease() {
   do { M5.update(); delay(10); } while (BtnPrev.isPressed() || BtnOk.isPressed() || BtnNext.isPressed());
-}
-
-// ---------- Shake Dice ----------
-static const uint16_t DICE_COLORS[] = {TFT_RED, TFT_BLUE, TFT_DARKGREEN, TFT_PURPLE, TFT_ORANGE};
-
-static void drawDie(int cx, int cy, int size, int value, uint16_t color) {
-  int h = size / 2, r = size / 10;
-  canvas.fillRoundRect(cx - h, cy - h, size, size, size / 6, color);
-  canvas.drawRoundRect(cx - h, cy - h, size, size, size / 6, TFT_WHITE);
-  int o = size / 4;
-  auto pip = [&](int dx, int dy) { canvas.fillCircle(cx + dx * o, cy + dy * o, r, TFT_WHITE); };
-  if (value % 2) pip(0, 0);
-  if (value >= 2) { pip(-1, -1); pip(1, 1); }
-  if (value >= 4) { pip(1, -1); pip(-1, 1); }
-  if (value == 6) { pip(-1, 0); pip(1, 0); }
-}
-
-static void drawDice(const int *vals, int n, uint16_t color, const char *footer) {
-  canvas.fillScreen(TFT_BLACK);
-  if (n == 1) {
-    drawDie(W / 2, H / 2 - 10, 130, vals[0], color);
-  } else {
-    drawDie(W / 4 + 5, H / 2 - 10, 95, vals[0], color);
-    drawDie(3 * W / 4 - 5, H / 2 - 10, 95, vals[1], color);
-  }
-  canvas.setTextDatum(bottom_center);
-  canvas.setTextColor(TFT_WHITE);
-  canvas.setFont(&fonts::FreeSansBold9pt7b);
-  canvas.drawString(footer, W / 2, H - 6);
-  canvas.pushSprite(0, 0);
-}
-
-static void runDice() {
-  int n = 1, vals[2] = {1, 1};
-  uint16_t color = DICE_COLORS[0];
-  drawDice(vals, n, color, "Shake me!");
-  waitRelease();
-  while (true) {
-    M5.update();
-    if (holdBack()) { waitRelease(); return; }
-    if (BtnPrev.wasClicked() || BtnNext.wasClicked()) {
-      n = 3 - n;  // toggle 1 <-> 2 dice
-      beep(880, 40);
-      drawDice(vals, n, color, n == 1 ? "1 die - shake!" : "2 dice - shake!");
-    }
-    float x, y, z;
-    readAccel(x, y, z);
-    float g = sqrtf(x * x + y * y + z * z);
-    if (fabsf(g - 1.0f) > 0.9f || BtnOk.wasClicked()) {
-      color = DICE_COLORS[esp_random() % 5];
-      for (int i = 0; i < 14; i++) {  // tumbling animation, slowing down
-        for (int k = 0; k < n; k++) vals[k] = 1 + esp_random() % 6;
-        drawDice(vals, n, color, "");
-        beep(300 + esp_random() % 500, 15);
-        delay(30 + i * 12);
-      }
-      char buf[24];
-      if (n == 1) snprintf(buf, sizeof buf, "You rolled %d!", vals[0]);
-      else snprintf(buf, sizeof buf, "%d + %d = %d", vals[0], vals[1], vals[0] + vals[1]);
-      drawDice(vals, n, color, buf);
-      beep(1046, 80); delay(90); beep(1568, 120);
-      delay(600);  // ignore the tail end of the shake
-    }
-    delay(20);
-  }
 }
 
 // ---------- Tilt Maze ----------
@@ -533,10 +468,8 @@ static void drawLetterCard(int L) {
   canvas.setFont(&fonts::FreeSansBold24pt7b);
   canvas.setTextSize(2);
   char big[3] = {(char)('A' + L), (char)('a' + L), 0};
-  canvas.drawString(big, W / 2, 92);
+  canvas.drawString(big, W / 2, 105);  // just the letter, no word underneath
   canvas.setTextSize(1);
-  canvas.setFont(&fonts::FreeSansBold18pt7b);
-  canvas.drawString(alpha_words[L], W / 2, 168);
   for (int i = 0; i < 26; i++)  // progress: which letter of 26
     canvas.fillCircle(14 + i * 8.5f, 210, i == L ? 4 : 2, i <= L ? TFT_WHITE : 0x8410);
   canvas.setFont(&fonts::Font0);
@@ -637,188 +570,25 @@ static void runAbcQuiz() {
 // Mic and speaker share the ES8311 codec, so only one can be running at a time.
 static const uint32_t REC_RATE = 16000, REC_SECS = 3, REC_LEN = REC_RATE * REC_SECS;
 // Each voice = playback speed (changes pitch and tempo together) + an effect run on the recording.
-enum Fx { FX_NONE, FX_REVERSE, FX_ROBOT, FX_ALIEN, FX_GHOST, FX_GIANT, FX_CAVE, FX_RADIO,
-          FX_UNDERWATER, FX_VILLAIN, FX_WOBBLY, FX_BEE,
-          FX_RETRO, FX_DROID, FX_GLITCH, FX_IDOLS, FX_AUTOTUNE, FX_STAGE,
-          FX_PRINCESS, FX_FAIRY, FX_MOUSE, FX_BEAR, FX_SORCERER, FX_TOY };
+enum Fx { FX_NONE, FX_REVERSE, FX_GIANT };
 struct Voice { const char *name; float speed; Fx fx; uint16_t color; };
+// Kept to the cleanest-sounding voices: plain speed changes, reverse, and a slow voice with echo.
 static const Voice voices[] = {
   {"Normal", 1.0f, FX_NONE, TFT_DARKGREEN},
   {"Chipmunk", 1.6f, FX_NONE, TFT_MAGENTA},
   {"Monster", 0.65f, FX_NONE, TFT_MAROON},
-  {"Backwards", 1.0f, FX_REVERSE, TFT_NAVY},
-  {"Robot", 1.0f, FX_ROBOT, 0x4208},
-  {"Retro Robot", 1.0f, FX_RETRO, 0x2945},
-  {"Space Droid", 1.0f, FX_DROID, 0x18E3},
-  {"Robot Glitch", 1.0f, FX_GLITCH, 0x5000},
-  {"Alien", 1.15f, FX_ALIEN, 0x0480},
-  {"Ghost", 0.85f, FX_GHOST, 0x4A69},
   {"Giant", 0.55f, FX_GIANT, 0x8200},
-  {"Cave Echo", 1.0f, FX_CAVE, 0x5140},
-  {"Walkie-Talkie", 1.0f, FX_RADIO, 0x3186},
-  {"Underwater", 0.95f, FX_UNDERWATER, 0x03B5},
-  {"Space Villain", 0.78f, FX_VILLAIN, 0x2000},
-  {"Wobbly", 1.0f, FX_WOBBLY, 0xC300},
-  {"Buzzy Bee", 1.9f, FX_BEE, 0xB580},
-  {"Idol Group", 1.0f, FX_IDOLS, 0xD8B9},
-  {"Auto-Tune Star", 1.0f, FX_AUTOTUNE, 0x901F},
-  {"Stage Mic", 1.0f, FX_STAGE, 0xC0A8},
-  {"Princess", 1.0f, FX_PRINCESS, 0xF3B5},
-  {"Fairy", 1.0f, FX_FAIRY, 0x5D7F},
-  {"Tiny Mouse", 1.15f, FX_MOUSE, 0x8C71},
-  {"Big Friendly Bear", 1.0f, FX_BEAR, 0x9260},
-  {"Evil Sorcerer", 1.0f, FX_SORCERER, 0x480F},
-  {"Talking Toy", 1.0f, FX_TOY, 0xFC60},
+  {"Backwards", 1.0f, FX_REVERSE, TFT_NAVY},
 };
 static const int NVOICES = sizeof voices / sizeof voices[0];
 static const size_t FX_CAP = REC_LEN * 2;  // room for echo tails
 
-// --- tiny DSP toolbox, all in place on a float buffer (16 kHz mono) ---
 static const float FS = (float)REC_RATE;
-static void fxLowpass(float *f, size_t n, float hz) {       // one-pole low-pass
-  float a = 1.0f - expf(-2.0f * PI * hz / FS), y = 0;
-  for (size_t i = 0; i < n; i++) { y += a * (f[i] - y); f[i] = y; }
-}
-static void fxHighpass(float *f, size_t n, float hz) {      // input minus its low-passed self
-  float a = 1.0f - expf(-2.0f * PI * hz / FS), y = 0;
-  for (size_t i = 0; i < n; i++) { y += a * (f[i] - y); f[i] -= y; }
-}
 static size_t fxEcho(float *f, size_t n, float ms, float fb, int repeats) {  // feedback delay, grows the buffer
   size_t d = (size_t)(ms * FS / 1000), len = min<size_t>(FX_CAP, n + d * repeats);
   for (size_t i = n; i < len; i++) f[i] = 0;
   for (size_t i = d; i < len; i++) f[i] += f[i - d] * fb;
   return len;
-}
-static void fxComb(float *f, size_t n, float ms, float fb) {  // very short echo = metal tube / helmet sound
-  size_t d = max<size_t>(1, (size_t)(ms * FS / 1000));
-  for (size_t i = d; i < n; i++) f[i] += f[i - d] * fb;
-}
-static void fxVibrato(float *f, size_t n, float hz, float depth) {  // wobbling delay = wobbling pitch
-  // Walk backwards so every read (from an earlier index) is still unmodified input.
-  for (size_t i = n; i-- > 0;) {
-    float d = depth + 2 + depth * sinf(2 * PI * hz * i / FS);
-    float pos = i - d;
-    if (pos < 0) { f[i] = 0; continue; }
-    size_t k = (size_t)pos; float t = pos - k;
-    f[i] = f[k] * (1 - t) + f[k + 1] * t;
-  }
-}
-static void fxRing(float *f, size_t n, float hz, float mix) {  // ring modulation = robot / alien buzz
-  for (size_t i = 0; i < n; i++) f[i] = f[i] * (1 - mix) + f[i] * sinf(2 * PI * hz * i / FS) * mix * 1.6f;
-}
-static void fxTremolo(float *f, size_t n, float hz, float depth) {
-  for (size_t i = 0; i < n; i++) f[i] *= 1 - depth * (0.5f + 0.5f * sinf(2 * PI * hz * i / FS));
-}
-static void fxDrive(float *f, size_t n, float gain) {          // soft clipping = crunchy / radio distortion
-  for (size_t i = 0; i < n; i++) f[i] = tanhf(f[i] * gain / 32768.0f) * 32768.0f / tanhf(gain);
-}
-
-
-// Pitch shift WITHOUT changing speed: two read heads sweep a 30 ms window of the input and
-// crossfade (sin^2 weights sum to 1), the "rotating tape head" trick. Adds into dst.
-// ratios: optional per-hop (256 samples) ratio track, e.g. from autotune; else constant `ratio`.
-static const int PS_WIN = 480, HOP = 256;
-static void pitchAdd(const int16_t *src, size_t n, float *dst, float ratio, float gain,
-                     size_t offset = 0, const float *ratios = nullptr) {
-  float ph = 0;
-  for (size_t i = 0; i < n && i + offset < FX_CAP; i++) {
-    float r = ratios ? ratios[i / HOP] : ratio;
-    ph += (1.0f - r) / PS_WIN;
-    ph -= floorf(ph);
-    float acc = 0;
-    for (int k = 0; k < 2; k++) {
-      float q = ph + 0.5f * k; if (q >= 1) q -= 1;
-      float pos = (float)i - q * PS_WIN;
-      if (pos < 0) continue;
-      size_t j = (size_t)pos; float t = pos - j;
-      float smp = src[j] + (j + 1 < n ? (src[j + 1] - src[j]) * t : 0);
-      float w = sinf(PI * q); acc += smp * w * w;
-    }
-    dst[i + offset] += acc * gain;
-  }
-}
-static float semis(float st) { return powf(2.0f, st / 12.0f); }
-
-// Pitch tracker: normalised autocorrelation on 512-sample frames every HOP, 80-500 Hz. 0 = unvoiced.
-static void pitchTrack(const int16_t *x, size_t n, float *f0, size_t frames) {
-  const int FR = 512, LMIN = 32, LMAX = 200;
-  for (size_t fi = 0; fi < frames; fi++) {
-    size_t s0 = fi * HOP; f0[fi] = 0;
-    if (s0 + FR + LMAX >= n) continue;
-    float e0 = 0;
-    for (int j = 0; j < FR; j++) e0 += (float)x[s0 + j] * x[s0 + j];
-    if (e0 < FR * 300.0f * 300.0f) continue;  // too quiet
-    float best = 0; int bl = 0;
-    for (int l = LMIN; l <= LMAX; l++) {
-      float c = 0, el = 0;
-      for (int j = 0; j < FR; j += 2) { float b = x[s0 + j + l]; c += (float)x[s0 + j] * b; el += b * b; }
-      float r = c / sqrtf(e0 * 0.5f * el + 1);
-      if (r > best) { best = r; bl = l; }
-    }
-    if (best > 0.55f && bl) f0[fi] = FS / bl;
-  }
-}
-// Ratio track that moves each voiced frame onto a target: the nearest C-major note (autotune)
-// or one fixed note (monotone robot). Unvoiced frames keep the last ratio so it doesn't jump.
-static void tuneRatios(const float *f0, float *ratios, size_t frames, bool monotone) {
-  static const int major[] = {0, 2, 4, 5, 7, 9, 11};
-  float last = 1;
-  for (size_t i = 0; i < frames; i++) {
-    if (f0[i] > 0) {
-      float target;
-      if (monotone) target = 140;
-      else {
-        float midi = 69 + 12 * log2f(f0[i] / 440.0f);
-        int base = (int)floorf(midi / 12) * 12, bestNote = 0; float bd = 99;
-        for (int o = -12; o <= 12; o += 12) for (int m : major) {
-          float d = fabsf(midi - (base + o + m)); if (d < bd) { bd = d; bestNote = base + o + m; }
-        }
-        target = 440.0f * powf(2.0f, (bestNote - 69) / 12.0f);
-      }
-      last = constrain(target / f0[i], 0.5f, 2.0f);
-    }
-    ratios[i] = last;
-  }
-}
-
-// Schroeder reverb: 4 damped combs in parallel then 2 allpasses. size scales the room. Grows the buffer.
-static size_t fxReverb(float *f, size_t n, float wet, float size, float tailSec) {
-  static float cb[4][1400], ab[2][420];
-  const int cl[4] = {557, 593, 641, 677}, al[2] = {225, 341};
-  int cn[4], an[2], ci[4] = {0}, ai[2] = {0};
-  float lp[4] = {0};
-  for (int k = 0; k < 4; k++) { cn[k] = min(1399, (int)(cl[k] * size)); memset(cb[k], 0, sizeof cb[k]); }
-  for (int k = 0; k < 2; k++) { an[k] = min(419, (int)(al[k] * size)); memset(ab[k], 0, sizeof ab[k]); }
-  size_t len = min<size_t>(FX_CAP, n + (size_t)(tailSec * FS));
-  for (size_t i = n; i < len; i++) f[i] = 0;
-  for (size_t i = 0; i < len; i++) {
-    float x = f[i], s = 0;
-    for (int k = 0; k < 4; k++) {
-      float y = cb[k][ci[k]];
-      lp[k] = y * 0.7f + lp[k] * 0.3f;
-      cb[k][ci[k]] = x + lp[k] * 0.84f;
-      ci[k] = (ci[k] + 1) % cn[k];
-      s += y;
-    }
-    s *= 0.25f;
-    for (int k = 0; k < 2; k++) {
-      float b = ab[k][ai[k]];
-      float o = -s + b;
-      ab[k][ai[k]] = s + b * 0.5f;
-      ai[k] = (ai[k] + 1) % an[k];
-      s = o;
-    }
-    f[i] = x * (1 - wet) + s * wet * 2.0f;
-  }
-  return len;
-}
-static void fxChime(float *f, size_t &len, const float *notes, int nn) {  // twinkly pings after the voice
-  size_t start = len, step = REC_RATE / 9, tot = min<size_t>(FX_CAP, start + step * nn + REC_RATE / 2);
-  for (size_t i = start; i < tot; i++) f[i] = 0;
-  for (int k = 0; k < nn; k++)
-    for (size_t i = 0; start + k * step + i < tot; i++)
-      f[start + k * step + i] += 7000 * expf(-i / 1800.0f) * sinf(2 * PI * notes[k] * i / FS);
-  len = tot;
 }
 
 // Runs the voice's effect on the recording; returns the output length (echo tails make it longer).
@@ -828,105 +598,7 @@ static size_t applyFx(const int16_t *rec, size_t n, float *f, int16_t *out, int 
   switch ((Fx)fx) {
     case FX_NONE: break;
     case FX_REVERSE: for (size_t i = 0; i < n / 2; i++) std::swap(f[i], f[n - 1 - i]); break;
-    case FX_ROBOT: fxRing(f, n, 50, 1.0f); fxComb(f, n, 9, 0.45f); break;
-    case FX_ALIEN: fxRing(f, n, 330, 0.7f); fxVibrato(f, n, 6, 25); break;
-    case FX_GHOST: fxVibrato(f, n, 1.5f, 40); fxLowpass(f, n, 3000); len = fxEcho(f, n, 220, 0.55f, 5); fxTremolo(f, len, 3, 0.3f); break;
     case FX_GIANT: len = fxEcho(f, n, 110, 0.35f, 4); break;
-    case FX_CAVE: len = fxEcho(f, n, 330, 0.55f, 6); break;
-    case FX_RADIO: {
-      fxHighpass(f, n, 450); fxHighpass(f, n, 450); fxLowpass(f, n, 2400); fxLowpass(f, n, 2400);
-      fxDrive(f, n, 4);
-      for (size_t i = 0; i < n; i++) f[i] += (int32_t)(esp_random() % 1200) - 600;  // static hiss
-      len = min<size_t>(FX_CAP, n + REC_RATE / 5);                                           // "roger" chirp
-      for (size_t i = n; i < len; i++) f[i] = (i - n < REC_RATE / 8) ? 9000 * sinf(2 * PI * 1400 * (i - n) / FS) : 0;
-      break;
-    }
-    case FX_UNDERWATER: fxLowpass(f, n, 450); fxLowpass(f, n, 450); fxVibrato(f, n, 7, 45); break;
-    case FX_VILLAIN: fxComb(f, n, 7, 0.65f); fxLowpass(f, n, 3500); fxDrive(f, n, 2.5f); break;
-    case FX_WOBBLY: fxVibrato(f, n, 4, 60); break;
-    case FX_BEE: fxTremolo(f, n, 30, 0.8f); break;
-    case FX_RETRO:  // 4 kHz sample-and-hold + 4-bit levels, like an old game console
-      for (size_t i = 0; i < n; i++) { float hld = f[i - i % 4]; f[i] = roundf(hld / 4096) * 4096; }
-      fxRing(f, n, 60, 0.3f); break;
-    case FX_DROID: {  // flatten the pitch to one note, then a metal-tube buzz
-      size_t frames = n / HOP + 1;
-      float *f0 = (float *)ps_malloc(frames * 4), *rt = (float *)ps_malloc(frames * 4);
-      if (f0 && rt) {
-        pitchTrack(rec, n, f0, frames); tuneRatios(f0, rt, frames, true);
-        memset(f, 0, FX_CAP * sizeof(float)); pitchAdd(rec, n, f, 1, 1, 0, rt);
-      }
-      free(f0); free(rt);
-      fxComb(f, n, 5, 0.5f); fxDrive(f, n, 2); break;
-    }
-    case FX_GLITCH: {  // stutters ("he-he-hello") and little reversed chunks
-      size_t si = 0, o = 0;
-      while (si < n && o < FX_CAP) {
-        size_t chunk = min<size_t>(n - si, 1600 + esp_random() % 1600);
-        uint32_t r = esp_random() % 10;
-        if (r < 3) {
-          size_t piece = min<size_t>(chunk, 700);
-          for (int rep = 0; rep < 3; rep++) for (size_t j = 0; j < piece && o < FX_CAP; j++) f[o++] = rec[si + j];
-        } else if (r == 3) {
-          for (size_t j = 0; j < chunk && o < FX_CAP; j++) f[o++] = rec[si + chunk - 1 - j];
-          si += chunk; continue;
-        }
-        for (size_t j = 0; j < chunk && o < FX_CAP; j++) f[o++] = rec[si + j];
-        si += chunk;
-      }
-      len = o; break;
-    }
-    case FX_IDOLS:  // you + a major third + a fifth, slightly late = a group singing together
-      memset(f, 0, FX_CAP * sizeof(float));
-      pitchAdd(rec, n, f, 1, 1.0f);
-      pitchAdd(rec, n, f, semis(4), 0.7f, 240);
-      pitchAdd(rec, n, f, semis(7), 0.6f, 400);
-      len = min<size_t>(FX_CAP, n + 400);
-      len = fxReverb(f, len, 0.25f, 1.0f, 0.6f); break;
-    case FX_AUTOTUNE: {
-      size_t frames = n / HOP + 1;
-      float *f0 = (float *)ps_malloc(frames * 4), *rt = (float *)ps_malloc(frames * 4);
-      if (f0 && rt) {
-        pitchTrack(rec, n, f0, frames); tuneRatios(f0, rt, frames, false);
-        memset(f, 0, FX_CAP * sizeof(float)); pitchAdd(rec, n, f, 1, 1, 0, rt);
-      }
-      free(f0); free(rt);
-      len = fxReverb(f, n, 0.2f, 0.9f, 0.5f); break;
-    }
-    case FX_STAGE:
-      fxHighpass(f, n, 150);
-      len = fxEcho(f, n, 90, 0.25f, 2);
-      len = fxReverb(f, len, 0.35f, 1.8f, 1.2f); break;
-    case FX_PRINCESS:
-      memset(f, 0, FX_CAP * sizeof(float)); pitchAdd(rec, n, f, semis(5), 1);
-      fxHighpass(f, n, 200);
-      len = fxReverb(f, n, 0.3f, 1.3f, 0.9f); break;
-    case FX_FAIRY: {
-      memset(f, 0, FX_CAP * sizeof(float)); pitchAdd(rec, n, f, semis(12), 1);
-      len = fxEcho(f, n, 180, 0.4f, 3);
-      const float tw[] = {2093, 2637, 3136, 4186};
-      fxChime(f, len, tw, 4); break;
-    }
-    case FX_MOUSE:
-      memset(f, 0, FX_CAP * sizeof(float)); pitchAdd(rec, n, f, semis(9), 1);
-      fxHighpass(f, n, 300); break;
-    case FX_BEAR:
-      memset(f, 0, FX_CAP * sizeof(float)); pitchAdd(rec, n, f, semis(-7), 1);
-      fxLowpass(f, n, 2500);
-      len = fxReverb(f, n, 0.15f, 0.6f, 0.3f); break;
-    case FX_SORCERER: {
-      memset(f, 0, FX_CAP * sizeof(float)); pitchAdd(rec, n, f, semis(-5), 1);
-      float env = 0, hp = 0;  // whisper layer: hiss that follows how loud you talk
-      for (size_t i = 0; i < n; i++) {
-        env += 0.002f * (fabsf((float)rec[i]) - env);
-        float nz = ((int32_t)(esp_random() % 2000) - 1000) / 1000.0f;
-        hp += 0.6f * (nz - hp);
-        f[i] += (nz - hp) * env * 1.2f;
-      }
-      fxLowpass(f, n, 4000);
-      len = fxReverb(f, n, 0.4f, 1.9f, 1.4f); break;
-    }
-    case FX_TOY:
-      fxHighpass(f, n, 700); fxLowpass(f, n, 3000); fxDrive(f, n, 2); fxVibrato(f, n, 8, 10); break;
   }
   // Gentle normalise: ~60% full scale, at most 3x. (90%/8x boosted hiss and clipped the little speaker.)
   float peak = 1;
@@ -980,7 +652,7 @@ static void cleanRecording(int16_t *x, size_t n) {
 static void playVoice(const int16_t *rec, int16_t *out, float *work, size_t n, int v) {
   M5.Speaker.stop();
   size_t len = applyFx(rec, n, work, out, voices[v].fx);
-  // Speed changes pitch + tempo together; the newer voices also pitch-shift inside applyFx.
+  // Speed changes pitch and tempo together.
   M5.Speaker.playRaw(out, len, (uint32_t)(REC_RATE * voices[v].speed), false, 1, 0, true);
 }
 static void runEcho() {
@@ -1038,11 +710,6 @@ static const uint32_t BG_COLOR = 0xCBDEEE, PANEL_COLOR = 0x6C7FA2, TILE_COLOR = 
 static const uint32_t DOT_ON = 0x7C8FAE, DOT_OFF = 0x9CAFC8;
 static const int ICON = 128, ICON_X = 56, ICON_Y = 46, STEP = 160, PANEL_Y = 203;
 
-static void iconDice(int x, int y) {
-  canvas.fillSmoothRoundRect(x + 14, y + 14, 72, 72, 16, (uint32_t)0xE5484D);
-  const int p[][2] = {{32, 32}, {68, 32}, {50, 50}, {32, 68}, {68, 68}};
-  for (auto &q : p) canvas.fillSmoothCircle(x + q[0], y + q[1], 7, TFT_WHITE);
-}
 static void iconMaze(int x, int y) {
   uint32_t c = 0x3E63DD;
   canvas.drawRect(x + 10, y + 10, 80, 80, c); canvas.drawRect(x + 11, y + 11, 78, 78, c);
@@ -1101,7 +768,6 @@ static void iconAbcQuiz(int x, int y) {
 
 struct Game { const char *name; uint32_t theme; void (*icon)(int, int); void (*run)(); };
 static const Game games[] = {
-  {"Shake Dice", 0xF2A7A9, iconDice, runDice},
   {"Tilt Maze", 0x9DB4F0, iconMaze, runMaze},
   {"Star Catcher", 0xA8D5B0, iconStars, runStars},
   {"Road Racer", 0xF5C38B, iconRace, runRace},
@@ -1156,7 +822,7 @@ void setup() {
   cfg.pmic_button = false;  // red button unused (see top of file)
   M5.begin(cfg);
   M5.Display.setBrightness(160);
-  M5.Speaker.setVolume(140);
+  M5.Speaker.setVolume(70);  // 0-255; was 140, too loud
   W = M5.Display.width();
   H = M5.Display.height();
   canvas.setPsram(true);
