@@ -12,6 +12,7 @@ The launcher is a carousel styled after the factory UI. ◀/▶ choose, OK start
 | Tilt Maze | Tilt to roll a ball through random mazes that grow each level |
 | Star Catcher | Tilt to catch stars and dodge rocks; high score kept in NVS |
 | Road Racer | Pseudo-3D road with analog tilt steering, traffic and stars; OK honks |
+| Sky Flyer | Fly a plane: tilt left/right to steer, forward to dive, back to climb; fly through rings, dodge birds |
 | Echo | Record 3 s and play it back in 5 voices: Normal, Chipmunk, Monster, Giant, Backwards |
 | ABC Learn | Flashcards: "Ay. Ay is for Apple!" |
 | ABC Quiz | "Find the letter Bee!" with 3 cards to choose from |

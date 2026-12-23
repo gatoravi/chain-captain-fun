@@ -1,4 +1,4 @@
-// KidGames for M5Stack Chain Captain: launcher with Tilt Maze, Star Catcher, Road Racer and Echo.
+// KidGames for M5Stack Chain Captain: launcher with Tilt Maze, Star Catcher, Road Racer, Sky Flyer, Echo and ABC games.
 // Buttons (as printed on the case): OK (G1) = select, PREV (G4) / NEXT (G5) = choose / option.
 // Hold PREV+NEXT together: in a game = back to menu, on the launcher = sleep. 2 min idle on battery = sleep.
 // Any front button wakes it. The red button is NOT used by this code: on the Captain, holding it
@@ -450,6 +450,179 @@ static void runRace() {
   }
 }
 
+// ---------- Sky Flyer (pseudo-3D flight: tilt left/right = steer, forward = dive, back = climb) ----------
+// Same projection as Road Racer: p = FLY_NEAR / z. The camera sits a little above and behind the plane,
+// and the ground rows use its height, so the fields spread out as you climb and rush past low down.
+static const float FLY_NEAR = 1.0f, FLY_FAR = 14.0f, CAM_UP = 0.35f;
+static const float PITCH_SIGN = 1.0f;  // flip to -1.0f if tilting forward climbs instead of dives
+struct FlyObj { float z, x, h; uint8_t kind; bool done; };  // kind 0 = ring, 1 = star, 2 = bird, 3 = cloud
+
+static void fillBar(float cx, float cy, float len, float th, float a, uint16_t c) {  // rotated rectangle
+  float ca = cosf(a), sa = sinf(a), ox = -sa * th, oy = ca * th;
+  float x1 = cx - ca * len, y1 = cy - sa * len, x2 = cx + ca * len, y2 = cy + sa * len;
+  canvas.fillTriangle(x1 + ox, y1 + oy, x2 + ox, y2 + oy, x2 - ox, y2 - oy, c);
+  canvas.fillTriangle(x1 + ox, y1 + oy, x2 - ox, y2 - oy, x1 - ox, y1 - oy, c);
+}
+
+static void drawPlane(int cx, int cy, float bank, float climb) {  // seen from behind; bank in radians
+  float ca = cosf(bank), sa = sinf(bank);
+  fillBar(cx, cy + 2, 46, 4, bank, 0xD000);                               // wings
+  canvas.fillCircle(cx - (int)(ca * 46), cy + 2 - (int)(sa * 46), 3, TFT_RED);    // wingtip lights
+  canvas.fillCircle(cx + (int)(ca * 46), cy + 2 + (int)(sa * 46), 3, TFT_GREEN);
+  float ty = -10 + climb * 4;                                              // tailplane tips with climb
+  fillBar(cx + sa * -ty, cy + ca * ty, 17, 2, bank, 0xA000);
+  canvas.fillTriangle(cx - (int)(ca * 4), cy - (int)(sa * 4), cx + (int)(ca * 4), cy + (int)(sa * 4),
+                      cx + (int)(sa * 26), cy - (int)(ca * 26), 0xD000);   // tail fin
+  canvas.fillCircle(cx, cy, 11, TFT_RED);                                  // fuselage
+  canvas.fillCircle(cx + (int)(sa * 5), cy - (int)(ca * 5), 5, 0x7DFF);    // cockpit glass
+}
+
+static void runPlane() {
+  Preferences prefs;
+  prefs.begin("kidgames");
+  int best = prefs.getInt("fly_best", 0);
+  waitRelease();
+  auto rnd = [](float a, float b) { return a + (b - a) * (esp_random() % 1000) / 1000.0f; };
+  while (true) {
+    float px = 0, ph = 1.0f, climb = 0, dist = 0, ringX = 0, ringH = 1.0f;
+    int lives = 3, bonus = 0, rings = 0;
+    uint32_t hurtUntil = 0, start = millis();
+    const int NO = 8;
+    FlyObj obj[NO];
+    for (int i = 0; i < NO; i++) {
+      uint8_t k = i < 3 ? 0 : i == 3 ? 1 : i < 6 ? 2 : 3;
+      obj[i] = {4.0f + i * 1.6f, 0, 1.0f, k, false};
+      if (k == 0) { obj[i].z = 4.0f + i * 4.5f; obj[i].x = 0; obj[i].h = 1.0f; }
+      if (k == 2) { obj[i].z = 10 + i * 2; obj[i].x = rnd(-1.2f, 1.2f); obj[i].h = rnd(0.3f, 2.0f); }
+      if (k == 3) { obj[i].x = rnd(-3, 3); obj[i].h = rnd(1.6f, 2.8f); obj[i].z = rnd(3, FLY_FAR); }
+    }
+    float nx, ny, nz;
+    readAccel(nx, ny, nz);
+    while (lives > 0) {
+      M5.update();
+      if (holdBack()) { waitRelease(); prefs.end(); return; }
+      if (BtnOk.wasPressed()) { beep(196, 60); delay(30); beep(220, 60); }  // engine "vroom"
+      if (BtnPrev.wasClicked() || BtnNext.wasClicked()) { readAccel(nx, ny, nz); beep(660, 40); }  // re-level
+      float ax, ay, az;
+      readAccel(ax, ay, az);
+      float steer = constrain((ax - nx) * -2.2f, -1.0f, 1.0f);              // same sign as Road Racer
+      float pitch = constrain((ay - ny) * 2.2f * PITCH_SIGN, -1.0f, 1.0f);  // + = climb (tilt back)
+
+      float speed = min(2.0f, 1.0f + (millis() - start) / 90000.0f);
+      float step = speed * 0.09f;
+      climb += (pitch - climb) * 0.15f;
+      px = constrain(px + steer * 0.045f * (0.4f + speed * 0.6f), -1.6f, 1.6f);
+      ph = constrain(ph + climb * 0.035f * (0.4f + speed * 0.6f), 0.15f, 2.2f);
+      dist += step;
+
+      float farRing = 0;
+      for (auto &o : obj) if (o.kind == 0) farRing = max(farRing, o.z);
+      for (auto &o : obj) {
+        o.z -= step * (o.kind == 2 ? 1.3f : o.kind == 3 ? 0.5f : 1.0f);     // birds fly at you, clouds drift
+        float dx = fabsf(o.x - px), dh = fabsf(o.h - ph);
+        if (!o.done && o.z < 1.3f && o.z > 0.9f) {
+          if (o.kind == 0 && dx < 0.34f && dh < 0.34f) {
+            o.done = true; rings++; bonus += 10; beep(1319, 50); delay(20); beep(1760, 80);
+          } else if (o.kind == 1 && dx < 0.3f && dh < 0.3f) {
+            o.done = true; o.z = 0; bonus += 25; beep(1568, 60);
+          } else if (o.kind == 2 && dx < 0.25f && dh < 0.25f && millis() > hurtUntil) {
+            o.done = true; lives--; hurtUntil = millis() + 1200; beep(110, 300);
+          }
+        }
+        if (o.z < 0.6f) {                                                    // passed: respawn far away
+          o.done = false;
+          if (o.kind == 0) {        // rings follow a gentle path you can steer along
+            ringX = constrain(ringX + rnd(-0.6f, 0.6f), -1.1f, 1.1f);
+            ringH = constrain(ringH + rnd(-0.5f, 0.5f), 0.35f, 1.9f);
+            o.z = max(FLY_FAR, farRing + 4.5f); o.x = ringX; o.h = ringH; farRing = o.z;
+          } else if (o.kind == 1) { o.z = FLY_FAR + rnd(0, 6); o.x = rnd(-1.1f, 1.1f); o.h = rnd(0.4f, 1.9f); }
+          else if (o.kind == 2) { o.z = FLY_FAR + rnd(0, 8); o.x = rnd(-1.3f, 1.3f); o.h = rnd(0.3f, 2.0f); }
+          else { o.z = FLY_FAR + rnd(0, 4); o.x = rnd(-3, 3); o.h = rnd(1.6f, 2.8f); }
+        }
+      }
+
+      // --- draw: sky, ground rows with field lines, objects far to near, plane ---
+      int hy = (int)(H * 0.42f + climb * 35);                               // nose up = horizon drops
+      float camH = ph + CAM_UP, k = W * 0.45f;
+      for (int y = 0; y < hy; y++) canvas.drawFastHLine(0, y, W, canvas.color565(min(255, 90 + y), min(255, 160 + y / 2), 255));
+      canvas.fillCircle(40, 26, 13, TFT_YELLOW);
+      for (int y = hy; y < H; y++) {
+        float z = camH * k / (y - hy + 1);                                   // ground distance of this row
+        bool stripe = fmodf(z * 1.2f + dist * 1.2f, 2.0f) < 1.0f;
+        uint16_t c = z > FLY_FAR ? 0x6E3B : stripe ? 0x3DA6 : 0x2E05;       // haze far away
+        canvas.drawFastHLine(0, y, W, c);
+        float sc = k / z;
+        for (int f = -6; f <= 6; f++) {                                      // field edges converge on the horizon
+          int fx = (int)(W / 2 + (f * 0.9f - px) * sc);
+          if (fx >= 0 && fx < W) canvas.drawFastHLine(fx, y, max(1, (int)(sc * 0.03f)), 0x1C83);
+        }
+      }
+      int order[NO];
+      for (int i = 0; i < NO; i++) order[i] = i;
+      std::sort(order, order + NO, [&](int a, int b) { return obj[a].z > obj[b].z; });
+      for (int i : order) {
+        auto &o = obj[i];
+        if (o.z < 0.7f || o.z > FLY_FAR + 8) continue;
+        float sc = k * FLY_NEAR / o.z;
+        int sx = (int)(W / 2 + (o.x - px) * sc), sy = (int)(hy + (camH - o.h) * sc);
+        if (sx < -80 || sx > W + 80 || sy < -80 || sy > H + 80) continue;
+        if (o.kind == 0) {
+          int r = (int)(0.38f * sc), th = max(1, (int)(0.05f * sc));
+          for (int t = 0; t < th; t++) canvas.drawCircle(sx, sy, r - t, o.done ? TFT_GREEN : TFT_ORANGE);
+        } else if (o.kind == 1) {
+          drawStar(sx, sy, max(2, (int)(0.12f * sc)), TFT_GOLD);
+        } else if (o.kind == 2) {
+          float flap = sinf(millis() / 90.0f + i) * 0.5f, s = 0.14f * sc;
+          fillBar(sx - s * 0.5f, sy, s * 0.5f, max(1.0f, s * 0.12f), 0.4f + flap, 0x2104);
+          fillBar(sx + s * 0.5f, sy, s * 0.5f, max(1.0f, s * 0.12f), -0.4f - flap, 0x2104);
+        } else {
+          int r = max(2, (int)(0.25f * sc));
+          canvas.fillCircle(sx - r, sy, r, TFT_WHITE); canvas.fillCircle(sx + r, sy, r, TFT_WHITE);
+          canvas.fillCircle(sx, sy - r / 2, r + r / 3, TFT_WHITE);
+        }
+      }
+      bool blink = millis() < hurtUntil && (millis() / 100) % 2;
+      if (!blink) drawPlane(W / 2, hy + (int)(CAM_UP * k / 1.1f), steer * 0.5f, climb);
+
+      int score = (int)(dist * 2) + bonus;
+      canvas.setFont(&fonts::FreeSansBold9pt7b);
+      canvas.setTextDatum(top_left);
+      canvas.setTextColor(TFT_WHITE);
+      canvas.drawString(String(score), 6, 4);
+      for (int i = 0; i < lives; i++) canvas.fillCircle(W - 12 - i * 16, 12, 5, TFT_RED);
+      canvas.fillRect(W - 10, 30, 5, 60, 0x4208);                            // altitude bar
+      canvas.fillRect(W - 10, 30 + (int)(60 * (1 - (ph - 0.15f) / 2.05f)), 5, 4, TFT_WHITE);
+      canvas.pushSprite(0, 0);
+      delay(10);
+      if (lives == 0) {
+        bool record = score > best;
+        if (record) { best = score; prefs.putInt("fly_best", best); }
+        canvas.fillScreen(TFT_BLACK);
+        canvas.setTextDatum(middle_center);
+        canvas.setFont(&fonts::FreeSansBold18pt7b);
+        canvas.setTextColor(record ? TFT_GOLD : TFT_WHITE);
+        canvas.drawString(record ? "NEW RECORD!" : "Game over", W / 2, H / 2 - 45);
+        canvas.setFont(&fonts::FreeSansBold12pt7b);
+        canvas.setTextColor(TFT_WHITE);
+        canvas.drawString(String("Score: ") + score, W / 2, H / 2);
+        canvas.setFont(&fonts::FreeSans9pt7b);
+        canvas.drawString(String("Rings: ") + rings + "   Best: " + best, W / 2, H / 2 + 30);
+        canvas.drawString("OK: again   hold < + >: menu", W / 2, H - 20);
+        canvas.pushSprite(0, 0);
+        if (record) { const float n[] = {784, 988, 1175, 1568}; for (float f : n) { beep(f, 110); delay(130); } }
+        else { beep(392, 150); delay(170); beep(262, 300); }
+      }
+    }
+    waitRelease();
+    while (true) {
+      M5.update();
+      if (holdBack()) { waitRelease(); prefs.end(); return; }
+      if (BtnOk.wasReleased()) break;
+      delay(10);
+    }
+  }
+}
+
 // ---------- Alphabet (Learn + Quiz), voice clips from Piper TTS in alphabet_audio.h ----------
 static const uint16_t ABC_COLORS[] = {0xE8E4, 0xFC60, 0x2E8B, 0x2B5F, 0x901F, 0xF81F, 0x07FF, 0xFD20};
 
@@ -749,6 +922,14 @@ static void iconRace(int x, int y) {
   canvas.fillRect(x + 30, y + 82, 8, 5, TFT_BLACK); canvas.fillRect(x + 62, y + 82, 8, 5, TFT_BLACK);
 }
 
+static void iconPlane(int x, int y) {
+  canvas.fillSmoothRoundRect(x + 6, y + 6, 88, 88, 18, (uint32_t)0x5BB4F0);
+  canvas.fillRect(x + 6, y + 66, 88, 28, (uint32_t)0x3DA64A);
+  canvas.fillSmoothRoundRect(x + 6, y + 60, 88, 34, 18, (uint32_t)0x3DA64A);
+  canvas.fillCircle(x + 26, y + 26, 8, TFT_WHITE); canvas.fillCircle(x + 36, y + 24, 10, TFT_WHITE);
+  canvas.fillCircle(x + 46, y + 28, 7, TFT_WHITE);
+  drawPlane(x + 50, y + 56, -0.25f, 0);
+}
 static void iconAbcLearn(int x, int y) {
   canvas.setFont(&fonts::FreeSansBold24pt7b);
   canvas.setTextDatum(middle_center);
@@ -771,6 +952,7 @@ static const Game games[] = {
   {"Tilt Maze", 0x9DB4F0, iconMaze, runMaze},
   {"Star Catcher", 0xA8D5B0, iconStars, runStars},
   {"Road Racer", 0xF5C38B, iconRace, runRace},
+  {"Sky Flyer", 0x9ED8F5, iconPlane, runPlane},
   {"Echo", 0xD3B4EC, iconEcho, runEcho},
   {"ABC Learn", 0xF7D774, iconAbcLearn, runAbcLearn},
   {"ABC Quiz", 0xB7E4A8, iconAbcQuiz, runAbcQuiz},
