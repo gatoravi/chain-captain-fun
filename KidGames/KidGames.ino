@@ -468,28 +468,29 @@ static void runRace() {
   }
 }
 
-// ---------- Sky Flyer (pseudo-3D flight over a cartoon map of New York) ----------
-// Tilt left/right = bank and steer. Tilt back = nose up (climb), forward = nose down (dive).
-// OK held = boost. Every game starts with a takeoff roll on a runway; touching the ground or water crashes.
-// Projection as in Road Racer: an object z ahead appears at scale k / z. The camera sits CAM_UP above and
-// behind the plane; each ground row is textured from the map (mode-7 style), straight into the sprite buffer.
-static const float FLY_NEAR = 1.0f, FLY_FAR = 14.0f, CAM_UP = 0.35f, PLANE_Z = 1.1f;
-static const float GROUND_H = 0.15f;      // plane height when its wheels are on the runway
+// ---------- Sky Flyer (free flight over a cartoon map of New York) ----------
+// Tilt left/right = bank, and the bank turns the plane (the view rolls with it). Tilt back = nose up
+// (climb), forward = nose down (dive). OK held = boost. Take off from the airport in Queens, fly anywhere
+// (the map wraps), and land back on the runway: low, slow, lined up and gentle. Anything else crashes.
+// Rendering: every ground pixel is un-rolled, projected to a ground distance z, and looked up in a 512x512
+// map texture in PSRAM (mode-7 style), written straight into the sprite buffer.
+static const float FLY_FAR = 16.0f, CAM_UP = 0.35f, PLANE_Z = 1.1f;
+static const float GROUND_H = 0.15f, CEILING = 6.0f, CLOUD_LO = 3.0f, CLOUD_HI = 3.6f;
 static const float PITCH_SIGN = 1.0f;     // flip to -1.0f if tilting forward climbs instead of dives
-static const float AIRPORT_END = 12.0f;   // first stretch of the flight is the airport
-static const float MAP_LEN = 40.0f, MAP_U0 = -16.0f, TEXEL = 0.08f;  // map: 32 x 40 world units
-static const int TEX_W = 400, TEX_H = 500;
-struct FlyObj { float z, x, h; uint8_t kind; bool done; };  // kind 0 = ring, 1 = star, 2 = bird, 3 = cloud
+static const float RWY_U = 5.95f, RWY_V0 = 23.5f, RWY_V1 = 32.5f, RWY_HALF = 0.35f;  // the runway
+static const float U_SPAN = 32.0f, V_SPAN = 40.0f;  // map covers u -16..16, v 0..40, then repeats
+static const int TEX = 512;                          // texture is TEX x TEX
+static const float TU = TEX / U_SPAN, TV = TEX / V_SPAN;
+struct FlyObj { float u, v, h; uint8_t kind; bool done; };  // kind 0 = ring, 1 = star, 2 = bird, 3 = cloud
 
-// Map palette (index -> colour). Built byte-swapped, as the 16-bit sprite buffer stores it.
 enum { M_WATER, M_WAVE, M_BORO, M_STREET, M_BLOCK_A, M_BLOCK_B, M_PARK, M_TREE, M_BRIDGE, M_SHORE,
        M_GRASS, M_RUNWAY, M_LINE, M_LAKE, M_AVENUE, M_STATUE, M_NCOL };
 static const uint8_t MAP_RGB[M_NCOL][3] = {
   {40, 90, 170}, {62, 116, 196}, {168, 158, 140}, {92, 92, 98}, {204, 194, 172}, {184, 174, 160},
   {64, 150, 62}, {34, 108, 40}, {170, 64, 44}, {218, 206, 160}, {92, 160, 72}, {70, 70, 76},
   {240, 240, 240}, {54, 124, 196}, {124, 124, 130}, {96, 196, 170}};
-static uint16_t mapPal[4][M_NCOL];        // 4 haze levels, near to far
-static uint8_t *nycMap = nullptr;         // TEX_H rows x TEX_W, in PSRAM
+static uint16_t mapPal[3][M_NCOL];        // 3 haze levels, byte-swapped for the sprite buffer
+static uint8_t *nycMap = nullptr;         // TEX x TEX, in PSRAM
 
 static float lerpTable(const float (*t)[2], int n, float v) {
   if (v <= t[0][0]) return t[0][1];
@@ -505,16 +506,21 @@ static float mhHalf(float v) {                                       // Manhatta
 
 static uint8_t mapCell(float u, float v) {
   auto inCircle = [](float u, float v, float cu, float cv, float r) { return (u - cu) * (u - cu) + (v - cv) * (v - cv) < r * r; };
-  uint32_t hsh = (uint32_t)((int)(u * 7.3f) * 73856093) ^ (uint32_t)((int)(v * 9.1f) * 19349663);
+  uint32_t hsh = (uint32_t)((int)(u * 7.3f + 999) * 73856093) ^ (uint32_t)((int)(v * 9.1f) * 19349663);
+  // the airport in Queens
+  if (u > 5.0f && u < 6.9f && v > 23.0f && v < 33.0f) {
+    float au = fabsf(u - RWY_U);
+    if (au < RWY_HALF && v > RWY_V0 && v < RWY_V1)
+      return (au > RWY_HALF - 0.04f || (au < 0.03f && fmodf(v, 1.0f) < 0.5f)) ? M_LINE : M_RUNWAY;
+    return M_GRASS;
+  }
   float cu = mhCenter(v), hw = mhHalf(v);
   bool manhattan = fabsf(u - cu) < hw;
   float njEdge = -4.6f + 0.4f * sinf(v * 0.2f);
   float eastEdge = v < 7 ? 2.6f + 0.2f * sinf(v) : 3.5f + 0.5f * sinf(v * 0.17f + 1);
-  // islands in the harbour
   if (inCircle(u, v, -2.8f, 1.6f, 0.12f)) return M_STATUE;           // Statue of Liberty
   if (inCircle(u, v, -2.8f, 1.6f, 0.38f) || inCircle(u, v, -3.4f, 2.7f, 0.26f)) return M_SHORE;  // Liberty, Ellis
   if (inCircle(u, v, 1.7f, 3.3f, 0.7f)) return (hsh % 5) ? M_PARK : M_TREE;  // Governors Island
-  // bridges over the rivers (drawn over water only)
   bool water = !manhattan && u > njEdge && u < eastEdge;
   if (water) {
     const float east[] = {8.6f, 9.6f, 12.2f, 20.0f};                 // Brooklyn, Manhattan, Williamsburg, Queensboro
@@ -531,50 +537,54 @@ static uint8_t mapCell(float u, float v) {
       return (hsh % 4) ? M_PARK : M_TREE;
     }
     if (v > 8 && v < 30 && fabsf(pu - (-1.3f + (v - 8) * 0.06f)) < 0.05f) return M_AVENUE;  // Broadway
-    float a = fmodf(pu + 20.0f, 0.6f);
-    if (a < 0.07f) return M_AVENUE;                                   // avenues run up the island
+    if (fmodf(pu + 20.0f, 0.6f) < 0.07f) return M_AVENUE;            // avenues run up the island
     if (fmodf(v, 0.22f) < 0.05f) return M_STREET;                    // cross streets
     return ((int)((pu + 20) / 0.6f) + (int)(v / 0.22f)) % 3 ? M_BLOCK_A : M_BLOCK_B;
   }
-  // New Jersey, Brooklyn, Queens: a coarser street grid
-  if (fmodf(u + 40.0f, 0.5f) < 0.06f || fmodf(v, 0.5f) < 0.06f) return M_STREET;
+  if (fmodf(u + 40.0f, 0.5f) < 0.06f || fmodf(v, 0.5f) < 0.06f) return M_STREET;  // NJ, Brooklyn, Queens
   return M_BORO;
 }
 
 static void buildNycMap() {
   if (nycMap) return;
-  nycMap = (uint8_t *)ps_malloc(TEX_W * TEX_H);
+  canvas.fillScreen(TFT_BLACK);
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::FreeSansBold12pt7b);
+  canvas.setTextColor(TFT_WHITE);
+  canvas.drawString("Loading New York...", W / 2, H / 2);
+  canvas.pushSprite(0, 0);
+  nycMap = (uint8_t *)ps_malloc(TEX * TEX);
   if (!nycMap) return;
-  for (int ty = 0; ty < TEX_H; ty++)
-    for (int tx = 0; tx < TEX_W; tx++)
-      nycMap[ty * TEX_W + tx] = mapCell(MAP_U0 + (tx + 0.5f) * TEXEL, (ty + 0.5f) * TEXEL);
-  // sandy shoreline: land cells next to water
-  for (int ty = 1; ty < TEX_H - 1; ty++)
-    for (int tx = 1; tx < TEX_W - 1; tx++) {
-      uint8_t &c = nycMap[ty * TEX_W + tx];
+  for (int ty = 0; ty < TEX; ty++)
+    for (int tx = 0; tx < TEX; tx++)
+      nycMap[ty * TEX + tx] = mapCell(-U_SPAN / 2 + (tx + 0.5f) / TU, (ty + 0.5f) / TV);
+  for (int ty = 1; ty < TEX - 1; ty++)                // sandy shoreline: land next to water
+    for (int tx = 1; tx < TEX - 1; tx++) {
+      uint8_t &c = nycMap[ty * TEX + tx];
       if (c != M_BORO && c != M_BLOCK_A && c != M_BLOCK_B && c != M_STREET) continue;
-      for (int d : {-1, 1, -TEX_W, TEX_W}) {
-        uint8_t n = nycMap[ty * TEX_W + tx + d];
+      for (int d : {-1, 1, -TEX, TEX}) {
+        uint8_t n = nycMap[ty * TEX + tx + d];
         if (n == M_WATER || n == M_WAVE) { c = M_SHORE; break; }
       }
     }
   const uint8_t haze[3] = {172, 200, 232};
-  for (int lv = 0; lv < 4; lv++)
+  for (int lv = 0; lv < 3; lv++)
     for (int i = 0; i < M_NCOL; i++) {
-      float f = lv * 0.22f;
+      float f = lv * 0.25f;
       uint8_t r = MAP_RGB[i][0] + (haze[0] - MAP_RGB[i][0]) * f, g = MAP_RGB[i][1] + (haze[1] - MAP_RGB[i][1]) * f,
               b = MAP_RGB[i][2] + (haze[2] - MAP_RGB[i][2]) * f;
       mapPal[lv][i] = __builtin_bswap16(lgfx::color565(r, g, b));
     }
 }
 
-// What's on the ground at world position (u across, wv along the flight)
-static uint8_t groundAt(float u, float wv) {
-  if (wv < AIRPORT_END) return fabsf(u) < 0.35f ? M_RUNWAY : M_GRASS;
+static float wrapU(float u) { return u - U_SPAN * floorf((u + U_SPAN / 2) / U_SPAN); }
+static float wrapV(float v) { return v - V_SPAN * floorf(v / V_SPAN); }
+static float deltaU(float d) { return d - U_SPAN * roundf(d / U_SPAN); }
+static float deltaV(float d) { return d - V_SPAN * roundf(d / V_SPAN); }
+static uint8_t groundAt(float u, float v) {
   if (!nycMap) return M_BORO;
-  int ty = (int)(fmodf(wv - AIRPORT_END, MAP_LEN) / TEXEL), tx = (int)((u - MAP_U0) / TEXEL);
-  if (tx < 0 || tx >= TEX_W) return M_BORO;
-  return nycMap[min(ty, TEX_H - 1) * TEX_W + tx];
+  int tx = ((int)((u + U_SPAN / 2) * TU + 16384)) & (TEX - 1), ty = ((int)(v * TV + 16384)) & (TEX - 1);
+  return nycMap[ty * TEX + tx];
 }
 
 static void fillBar(float cx, float cy, float len, float th, float a, uint16_t c) {  // rotated rectangle
@@ -590,25 +600,25 @@ static void drawPlane(int cx, int cy, float bank, float pitch, bool gear, bool f
   float ca = cosf(bank), sa = sinf(bank);
   auto X = [&](float dx, float dy) { return (int)(cx + dx * ca - dy * sa); };
   auto Y = [&](float dx, float dy) { return (int)(cy + dx * sa + dy * ca); };
-  float L = 11 + pitch * 15;                       // nose end height above the tail on screen
-  float wy = -L * 0.6f - 2;                        // wings partway up the body
+  float L = 11 + pitch * 15;
+  float wy = -L * 0.6f - 2;
   bool top = pitch < -0.1f;
   uint16_t body = 0xD000, wing = top ? 0xF9E7 : 0x9000;
-  float wth = 2.5f + fabsf(pitch) * 3.5f;          // wings look thicker when you see their top or belly
+  float wth = 2.5f + fabsf(pitch) * 3.5f;
   if (gear) for (int s : {-1, 1}) {
     canvas.drawLine(X(s * 12, wy), Y(s * 12, wy), X(s * 12, wy + 9), Y(s * 12, wy + 9), TFT_BLACK);
     canvas.fillCircle(X(s * 12, wy + 9), Y(s * 12, wy + 9), 3, TFT_BLACK);
   }
-  if (!top) canvas.fillCircle(X(0, -L - 6), Y(0, -L - 6), 6, (uint16_t)0x18E3);  // cockpit peeking over
+  if (!top) canvas.fillCircle(X(0, -L - 6), Y(0, -L - 6), 6, (uint16_t)0x18E3);
   fillBar(X(0, wy), Y(0, wy), 44, wth, bank, wing);
-  canvas.fillCircle(X(-44, wy), Y(-44, wy), 3, TFT_RED);    // left wingtip light
-  canvas.fillCircle(X(44, wy), Y(44, wy), 3, TFT_GREEN);    // right
+  canvas.fillCircle(X(-44, wy), Y(-44, wy), 3, TFT_RED);
+  canvas.fillCircle(X(44, wy), Y(44, wy), 3, TFT_GREEN);
   canvas.fillTriangle(X(-5, 0), Y(-5, 0), X(5, 0), Y(5, 0), X(9, -L), Y(9, -L), body);
   canvas.fillTriangle(X(-5, 0), Y(-5, 0), X(9, -L), Y(9, -L), X(-9, -L), Y(-9, -L), body);
   canvas.fillCircle(X(0, -L), Y(0, -L), 9, TFT_RED);
-  if (top) canvas.fillCircle(X(0, -L - 2), Y(0, -L - 2), 6, (uint16_t)0x5D7F);  // cockpit glass from above
-  fillBar(X(0, -3 + pitch * 2), Y(0, -3 + pitch * 2), 17, 2, bank, (uint16_t)0xB000);  // tailplane
-  canvas.fillTriangle(X(-3, -1), Y(-3, -1), X(3, -1), Y(3, -1), X(0, -27), Y(0, -27), body);  // fin
+  if (top) canvas.fillCircle(X(0, -L - 2), Y(0, -L - 2), 6, (uint16_t)0x5D7F);
+  fillBar(X(0, -3 + pitch * 2), Y(0, -3 + pitch * 2), 17, 2, bank, (uint16_t)0xB000);
+  canvas.fillTriangle(X(-3, -1), Y(-3, -1), X(3, -1), Y(3, -1), X(0, -27), Y(0, -27), body);
   canvas.fillCircle(X(0, 0), Y(0, 0), 5, (uint16_t)0x8000);
   canvas.fillCircle(X(0, 0), Y(0, 0), 2, TFT_BLACK);
   if (flame) {
@@ -629,7 +639,7 @@ static void initFlySounds() {
   uint32_t r = 12345; float lp = 0;
   for (auto &s : windNoise) { r = r * 1103515245 + 12345; lp += 0.25f * ((int)(r >> 16 & 0x7FFF) - 16384 - lp); s = (int16_t)(lp * 0.9f); }
   if (!crashSnd) crashSnd = (int16_t *)ps_malloc(CRASH_LEN * 2);
-  if (crashSnd) {                                  // noise burst plus a falling rumble, fading out
+  if (crashSnd) {
     float ph = 0; lp = 0;
     for (size_t i = 0; i < CRASH_LEN; i++) {
       float t = i / 16000.0f, env = expf(-t * 3.2f);
@@ -641,14 +651,14 @@ static void initFlySounds() {
   M5.Speaker.setChannelVolume(CH_WIND, 0);
   M5.Speaker.setChannelVolume(CH_FX, 220);
 }
-static void feedEngine(float rate) {               // rate 1.0 = recorded pitch
+static void feedEngine(float rate) {
   while (M5.Speaker.isPlaying(CH_ENGINE) < 2) {
     size_t n = min<size_t>(ENG_SLICE, sizeof snd_prop / 2 - engPos);
     M5.Speaker.playRaw(snd_prop + engPos, n, (uint32_t)(16000 * rate), false, 1, CH_ENGINE, false);
     engPos = (engPos + n) % (sizeof snd_prop / 2);
   }
 }
-static void feedWind(float level) {                // 0..1
+static void feedWind(float level) {
   M5.Speaker.setChannelVolume(CH_WIND, (uint8_t)(constrain(level, 0.0f, 1.0f) * 170));
   while (M5.Speaker.isPlaying(CH_WIND) < 2) M5.Speaker.playRaw(windNoise, 1600, 16000, false, 1, CH_WIND, false);
 }
@@ -663,18 +673,27 @@ static void runPlane() {
   waitRelease();
   auto rnd = [](float a, float b) { return a + (b - a) * (esp_random() % 1000) / 1000.0f; };
   auto quit = [&]() { stopFlySounds(); waitRelease(); prefs.end(); };
+  static uint16_t skyLut[240 + 160];
   while (true) {
-    float px = 0, ph = GROUND_H, climb = 0, dist = 0, speed = 0, ringX = 0, ringH = 1.0f;
-    int lives = 3, bonus = 0, rings = 0;
-    bool airborne = false;
-    uint32_t hurtUntil = 0, start = millis(), readySince = 0, lastWarn = 0;
-    const int NO = 8;
+    // camera position (pu, pv), heading th (0 = up the map, +v), altitude ph
+    float th = 0, pu = RWY_U, pv = RWY_V0 + 0.6f - PLANE_Z, ph = GROUND_H, climb = 0, bank = 0, speed = 0, dist = 0;
+    float ringX = 0, ringH = 1.2f;
+    int lives = 3, bonus = 0, rings = 0, landings = 0;
+    int phase = 0;                                    // 0 = takeoff roll, 1 = flying, 2 = landed, rolling out
+    uint32_t hurtUntil = 0, start = millis(), readySince = 0, lastWarn = 0, stoppedAt = 0, msgUntil = 0;
+    const char *msg = nullptr;
+    const int NO = 10;
     FlyObj obj[NO];
-    for (int i = 0; i < NO; i++) {                 // everything starts beyond the airport
-      uint8_t k = i < 3 ? 0 : i == 3 ? 1 : i < 6 ? 2 : 3;
-      obj[i] = {AIRPORT_END + 6 + i * 2.0f, rnd(-1.2f, 1.2f), rnd(0.4f, 2.0f), k, false};
-      if (k == 0) { obj[i].z = AIRPORT_END + 6 + i * 4.5f; obj[i].x = 0; obj[i].h = 1.0f; }
-      if (k == 3) { obj[i].x = rnd(-3, 3); obj[i].h = rnd(1.6f, 2.8f); obj[i].z = rnd(3, FLY_FAR); }
+    auto spawn = [&](FlyObj &o, float z, float x) {
+      float fu = sinf(th), fv = cosf(th), ru = cosf(th), rv = -sinf(th);
+      o.u = wrapU(pu + fu * z + ru * x); o.v = wrapV(pv + fv * z + rv * x); o.done = false;
+    };
+    for (int i = 0; i < NO; i++) {
+      obj[i].kind = i < 3 ? 0 : i == 3 ? 1 : i < 6 ? 2 : 3;
+      if (obj[i].kind == 0) { spawn(obj[i], 14 + i * 4.5f, 0); obj[i].h = 1.2f; }
+      else if (obj[i].kind == 1) { spawn(obj[i], 22, rnd(-1, 1)); obj[i].h = rnd(0.6f, 2.5f); }
+      else if (obj[i].kind == 2) { spawn(obj[i], rnd(16, 26), rnd(-2, 2)); obj[i].h = rnd(0.5f, 2.4f); }
+      else { spawn(obj[i], rnd(-8, 16), rnd(-12, 12)); obj[i].h = rnd(CLOUD_LO, CLOUD_HI); }
     }
     float nx, ny, nz;
     readAccel(nx, ny, nz);
@@ -682,169 +701,227 @@ static void runPlane() {
       M5.update();
       if (holdBack()) { quit(); return; }
       if (BtnPrev.wasClicked() || BtnNext.wasClicked()) { readAccel(nx, ny, nz); beep(660, 40); }  // re-level
-      bool boost = BtnOk.isPressed() && airborne;
+      bool boost = BtnOk.isPressed() && phase == 1;
       float ax, ay, az;
       readAccel(ax, ay, az);
       float steer = constrain((ax - nx) * -2.2f, -1.0f, 1.0f);              // same sign as Road Racer
       float pitch = constrain((ay - ny) * 2.2f * PITCH_SIGN, -1.0f, 1.0f);  // + = nose up (tilt back)
+      float fu = sinf(th), fv = cosf(th), ru = cosf(th), rv = -sinf(th);
+      float planeU = pu + fu * PLANE_Z, planeV = pv + fv * PLANE_Z;
+      uint8_t under = groundAt(planeU, planeV);
+      bool overAirport = under == M_RUNWAY || under == M_LINE || under == M_GRASS;
 
-      // --- flight model: the nose angle sets the climb rate; diving speeds you up, climbing slows you ---
+      // --- flight model ---
       const char *hint = nullptr;
-      if (!airborne) {                              // takeoff roll
+      if (phase == 0) {                               // takeoff roll
         speed = min(0.85f, speed + 0.007f);
-        climb += (0 - climb) * 0.2f;
+        climb += (0 - climb) * 0.2f; bank += (0 - bank) * 0.2f;
+        th += steer * 0.012f * speed;                 // a little nose-wheel steering
         if (speed >= 0.8f) {
           if (!readySince) readySince = millis();
           hint = "Tilt back to take off!";
-          float want = millis() - readySince > 4000 ? 0.6f : pitch;  // lifts off by itself after 4 s
-          if (want > 0.25f) { airborne = true; climb = want; beep(523, 60); delay(20); beep(659, 60); delay(20); beep(784, 90); }
-        } else hint = "Engine on...";
-      } else {
+          float want = millis() - readySince > 4000 ? 0.6f : pitch;
+          if (want > 0.25f) { phase = 1; climb = want; readySince = 0; beep(523, 60); delay(20); beep(659, 60); delay(20); beep(784, 90); }
+        } else hint = landings ? "Here we go again..." : "Engine on...";
+      } else if (phase == 1) {
         climb += (pitch - climb) * 0.15f;
+        bank += (steer - bank) * 0.12f;
+        th += bank * 0.035f * (0.5f + speed * 0.5f);  // banking turns the plane
         float cruise = min(2.0f, 1.0f + (millis() - start) / 90000.0f);
         float target = cruise + (boost ? 0.7f : 0) - climb * 0.35f;
         speed += (target - speed) * 0.03f;
-        ph += climb * 0.035f * (0.4f + speed * 0.6f);
-        if (ph > 2.2f) { ph = 2.2f; climb = min(climb, 0.0f); }
+        float strain = (ph > CEILING - 0.6f && climb > 0) ? (CEILING - ph) / 0.6f : 1.0f;  // thin air up high
+        ph = min(CEILING, ph + climb * 0.035f * (0.4f + speed * 0.6f) * strain);
+        if (ph > CEILING - 0.4f) hint = "Too high!";
+        if (ph <= GROUND_H) {                         // touchdown: landing or crash?
+          bool aligned = fabsf(sinf(th)) < 0.7f;      // within ~45 degrees of the runway direction
+          bool gentle = climb > -0.5f;
+          if (overAirport && aligned && gentle) {
+            bool onRunway = under != M_GRASS;
+            phase = 2; ph = GROUND_H; climb = 0; landings++;
+            bonus += onRunway ? 100 : 50; lives = min(3, lives + 1);
+            msg = onRunway ? "Perfect landing! +100" : "Bumpy landing! +50"; msgUntil = millis() + 3000;
+            const float n[] = {659, 784, 1047, 1319}; for (float f : n) { beep(f, 70); delay(80); }
+          } else if (millis() > hurtUntil) {
+            bool splash = under <= M_WAVE || under == M_LAKE;
+            M5.Speaker.stop(CH_ENGINE); M5.Speaker.stop(CH_WIND);
+            if (crashSnd) M5.Speaker.playRaw(crashSnd, CRASH_LEN, splash ? 24000 : 16000, false, 1, CH_FX, true);
+            int cx = W / 2, cy = H - 50;
+            for (int f = 0; f < 28; f++) {
+              int r = 6 + f * 3;
+              if (splash) {
+                canvas.fillCircle(cx, cy, r, f % 2 ? (uint16_t)0xFFFF : (uint16_t)0x9EDF);
+                for (int d = 0; d < 6; d++) canvas.fillCircle(cx + (int)(cosf(d + f * 0.1f) * r * 1.2f), cy - (int)(fabsf(sinf(d * 1.7f)) * r * 1.4f), 4, TFT_WHITE);
+              } else {
+                canvas.fillCircle(cx, cy, r, (uint16_t)0x4208);
+                canvas.fillCircle(cx, cy, r * 3 / 4, TFT_RED);
+                canvas.fillCircle(cx, cy, r / 2, TFT_ORANGE);
+                canvas.fillCircle(cx, cy, r / 4, TFT_YELLOW);
+              }
+              canvas.pushSprite(0, 0);
+              delay(30);
+            }
+            lives--;
+            ph = 1.5f; climb = 0; bank = 0; speed = 1.0f; hurtUntil = millis() + 2000;
+          } else ph = GROUND_H + 0.01f;
+        }
+      } else {                                        // landed: roll out, then take off again
+        speed = max(0.0f, speed - 0.012f);
+        bank += (0 - bank) * 0.2f; climb += (0 - climb) * 0.2f;
+        th += steer * 0.012f * speed;
+        if (speed == 0 && !stoppedAt) stoppedAt = millis();
+        if (stoppedAt && millis() - stoppedAt > 1500) { phase = 0; stoppedAt = 0; }
       }
-      px = constrain(px + steer * 0.045f * (airborne ? 0.4f + speed * 0.6f : speed * 0.3f), -1.6f, 1.6f);
       float step = speed * 0.09f;
+      pu = wrapU(pu + fu * step); pv = wrapV(pv + fv * step);
       dist += step;
 
       // --- sounds ---
-      feedEngine(airborne ? 0.75f + speed * 0.28f + (boost ? 0.2f : 0) + climb * 0.08f : 0.55f + speed * 0.45f);
-      feedWind(airborne ? (-climb - 0.3f) * speed * 0.8f + (boost ? 0.25f : 0) : 0);
-      if (airborne && ph < 0.45f && millis() - lastWarn > 350) { beep(1200, 50); lastWarn = millis(); }
+      float fog = max(0.0f, 1 - fabsf(ph - (CLOUD_LO + CLOUD_HI) / 2) / ((CLOUD_HI - CLOUD_LO) / 2));
+      float engine = phase == 1 ? 0.75f + speed * 0.28f + (boost ? 0.2f : 0) + climb * 0.08f - (ph > CEILING - 0.6f ? 0.12f : 0)
+                                : 0.5f + speed * 0.5f;
+      feedEngine(engine);
+      feedWind(phase == 1 ? (-climb - 0.3f) * speed * 0.8f + (boost ? 0.25f : 0) + ph / CEILING * 0.35f + fog * 0.5f : 0);
+      bool lowWarn = phase == 1 && ph < 0.45f && !overAirport;
+      if (lowWarn && millis() - lastWarn > 350) { beep(1200, 50); lastWarn = millis(); }
+      if (phase == 1 && overAirport && ph < 0.8f && !hint) hint = "Landing... gently!";
 
-      // --- crash: ground, rooftops or water ---
-      if (airborne && ph <= GROUND_H * 0.8f && millis() > hurtUntil) {
-        bool splash = groundAt(px, dist + PLANE_Z) <= M_WAVE || groundAt(px, dist + PLANE_Z) == M_LAKE;
-        M5.Speaker.stop(CH_ENGINE); M5.Speaker.stop(CH_WIND);
-        if (crashSnd) M5.Speaker.playRaw(crashSnd, CRASH_LEN, splash ? 24000 : 16000, false, 1, CH_FX, true);
-        int cx = W / 2, cy = H - 40;
-        for (int f = 0; f < 28; f++) {             // fireball or splash over the frozen frame
-          int r = 6 + f * 3;
-          if (splash) {
-            canvas.fillCircle(cx, cy, r, f % 2 ? (uint16_t)0xFFFF : (uint16_t)0x9EDF);
-            for (int d = 0; d < 6; d++) canvas.fillCircle(cx + (int)(cosf(d + f * 0.1f) * r * 1.2f), cy - (int)(fabsf(sinf(d * 1.7f)) * r * 1.4f), 4, TFT_WHITE);
-          } else {
-            canvas.fillCircle(cx, cy, r, (uint16_t)0x4208);
-            canvas.fillCircle(cx, cy, r * 3 / 4, TFT_RED);
-            canvas.fillCircle(cx, cy, r / 2, TFT_ORANGE);
-            canvas.fillCircle(cx, cy, r / 4, TFT_YELLOW);
-          }
-          canvas.pushSprite(0, 0);
-          delay(30);
-        }
-        lives--;
-        ph = 1.0f; climb = 0; speed = 1.0f; hurtUntil = millis() + 2000;
-        if (lives == 0) continue;
-      }
-
-      // --- rings, stars, birds, clouds ---
+      // --- rings, stars, birds, clouds (positions relative to the camera, in its frame) ---
       float farRing = 0;
-      for (auto &o : obj) if (o.kind == 0) farRing = max(farRing, o.z);
+      for (auto &o : obj) if (o.kind == 0) {
+        float du = deltaU(o.u - pu), dv = deltaV(o.v - pv);
+        farRing = max(farRing, du * fu + dv * fv);
+      }
       for (auto &o : obj) {
-        o.z -= step * (o.kind == 2 ? 1.3f : o.kind == 3 ? 0.5f : 1.0f);     // birds fly at you, clouds drift
-        float dx = fabsf(o.x - px), dh = fabsf(o.h - ph);
-        if (airborne && !o.done && o.z < 1.3f && o.z > 0.9f) {
+        float du = deltaU(o.u - pu), dv = deltaV(o.v - pv);
+        float zf = du * fu + dv * fv, xr = du * ru + dv * rv;
+        float dx = fabsf(xr), dh = fabsf(o.h - ph);
+        if (phase == 1 && !o.done && zf < PLANE_Z + 0.2f && zf > PLANE_Z - 0.2f) {
           if (o.kind == 0 && dx < 0.34f && dh < 0.34f) {
             o.done = true; rings++; bonus += 10; beep(1319, 50); delay(20); beep(1760, 80);
           } else if (o.kind == 1 && dx < 0.3f && dh < 0.3f) {
-            o.done = true; o.z = 0; bonus += 25; beep(1568, 60);
+            o.done = true; o.h = -10; bonus += 25; beep(1568, 60);
           } else if (o.kind == 2 && dx < 0.25f && dh < 0.25f && millis() > hurtUntil) {
             o.done = true; lives--; hurtUntil = millis() + 1200; beep(110, 300);
           }
         }
-        if (o.z < 0.6f) {                                                    // passed: respawn far away
-          o.done = false;
-          if (o.kind == 0) {        // rings follow a gentle path you can steer along
-            ringX = constrain(ringX + rnd(-0.6f, 0.6f), -1.1f, 1.1f);
-            ringH = constrain(ringH + rnd(-0.5f, 0.5f), 0.4f, 1.9f);
-            o.z = max(FLY_FAR, farRing + 4.5f); o.x = ringX; o.h = ringH; farRing = o.z;
-          } else if (o.kind == 1) { o.z = FLY_FAR + rnd(0, 6); o.x = rnd(-1.1f, 1.1f); o.h = rnd(0.4f, 1.9f); }
-          else if (o.kind == 2) { o.z = FLY_FAR + rnd(0, 8); o.x = rnd(-1.3f, 1.3f); o.h = rnd(0.35f, 2.0f); }
-          else { o.z = FLY_FAR + rnd(0, 4); o.x = rnd(-3, 3); o.h = rnd(1.6f, 2.8f); }
+        bool gone = o.kind == 3 ? (du * du + dv * dv > 20 * 20) : (zf < 0.6f || zf > FLY_FAR + 14 || dx > 14);
+        if (gone && phase != 0) {
+          if (o.kind == 0) {        // rings follow a gentle path ahead of you
+            ringX = constrain(ringX + rnd(-0.7f, 0.7f), -1.2f, 1.2f);
+            ringH = constrain(ringH + rnd(-0.6f, 0.6f), 0.5f, 4.2f);
+            float z = max(FLY_FAR, farRing + 4.5f); spawn(o, z, ringX); o.h = ringH; farRing = z;
+          } else if (o.kind == 1) { spawn(o, FLY_FAR + rnd(0, 8), rnd(-1.2f, 1.2f)); o.h = rnd(0.5f, 4.5f); }
+          else if (o.kind == 2) { spawn(o, FLY_FAR + rnd(0, 10), rnd(-1.5f, 1.5f)); o.h = rnd(0.4f, 2.5f); }
+          else { spawn(o, rnd(10, 18), rnd(-12, 12)); o.h = rnd(CLOUD_LO, CLOUD_HI); }
         }
       }
 
-      // --- draw: sky, textured ground, shadow, objects far to near, plane ---
-      int hy = (int)(H * 0.42f + climb * 35);                               // nose up = horizon drops
-      float camH = ph + CAM_UP, k = W * 0.45f;
-      for (int y = 0; y < hy; y++) canvas.drawFastHLine(0, y, W, canvas.color565(min(255, 90 + y), min(255, 160 + y / 2), 255));
-      canvas.fillCircle(40, 26, 13, TFT_YELLOW);
+      // --- draw ---
+      float B = bank * 0.9f, roll = -B * 0.6f, cr = cosf(roll), sr = sinf(roll);
+      float cx = W / 2.0f, cy = H / 2.0f;
+      float hy = H * 0.42f + climb * 35;                                     // nose up = horizon drops
+      float camH = ph + CAM_UP, k = W * 0.45f, invk = 1 / k, camHk = camH * k;
+      float z1 = 6 + ph * 1.5f, z2 = 10 + ph * 2.5f, z3 = FLY_FAR + 4 + ph * 3;  // hazier further away / higher
+      float alt = ph / CEILING;
+      for (int i = 0; i < 400; i++) {                                         // sky gets deeper blue up high
+        int y = i - 160;
+        float t = constrain((y - (hy - 140)) / 140.0f, 0.0f, 1.0f);
+        uint8_t r = (uint8_t)((60 + 140 * t) * (1 - 0.55f * alt)), g = (uint8_t)((130 + 90 * t) * (1 - 0.35f * alt)), b = (uint8_t)(255 * (1 - 0.15f * alt));
+        skyLut[i] = __builtin_bswap16(lgfx::color565(r, g, b));
+      }
+      uint16_t hazeC = __builtin_bswap16(lgfx::color565(180, 205, 232));
       uint16_t *fb = (uint16_t *)canvas.getBuffer();
-      for (int y = max(0, hy); y < H; y++) {
-        float z = camH * k / (y - hy + 1);                                   // ground distance of this row
-        int lv = z > FLY_FAR ? 3 : z > 10 ? 2 : z > 6 ? 1 : 0;
-        float wv = z + dist, sc = k / z;
+      for (int y = 0; y < H; y++) {
+        float xp = -cx * cr + (y - cy) * sr, yp = cx * sr + (y - cy) * cr + cy;  // un-rolled coords at x = 0
         uint16_t *row = fb + y * W;
-        if (lv == 3) { uint16_t c = mapPal[3][M_BORO]; for (int x = 0; x < W; x++) row[x] = c; continue; }
-        float u = px - (W / 2) / sc, du = 1 / sc;
-        if (wv < AIRPORT_END) {                                              // airport: grass and runway
-          bool dash = fmodf(wv, 1.0f) < 0.5f;
-          for (int x = 0; x < W; x++, u += du) {
-            float au = fabsf(u);
-            uint8_t c = au >= 0.35f ? M_GRASS : (au > 0.31f || (au < 0.03f && dash)) ? M_LINE : M_RUNWAY;
-            row[x] = mapPal[lv][c];
-          }
-        } else if (nycMap) {
-          const uint8_t *trow = nycMap + min(TEX_H - 1, (int)(fmodf(wv - AIRPORT_END, MAP_LEN) / TEXEL)) * TEX_W;
-          int32_t ui = (int32_t)((u - MAP_U0) / TEXEL * 65536), dui = (int32_t)(du / TEXEL * 65536);
-          for (int x = 0; x < W; x++, ui += dui) {
-            int tx = ui >> 16;
-            row[x] = mapPal[lv][(tx >= 0 && tx < TEX_W) ? trow[tx] : M_BORO];
-          }
+        for (int x = 0; x < W; x++, xp += cr, yp -= sr) {
+          float dy = yp - hy;
+          if (dy < 0.5f) { int i = (int)yp + 160; row[x] = skyLut[i < 0 ? 0 : i > 399 ? 399 : i]; continue; }
+          float z = camHk / dy;
+          if (z > z3) { row[x] = hazeC; continue; }
+          float lat = xp * z * invk;
+          float u = pu + fu * z + ru * lat, v = pv + fv * z + rv * lat;
+          int tx = ((int)((u + U_SPAN / 2) * TU + 16384)) & (TEX - 1), ty = ((int)(v * TV + 16384)) & (TEX - 1);
+          row[x] = mapPal[z > z2 ? 2 : z > z1 ? 1 : 0][nycMap ? nycMap[ty * TEX + tx] : M_BORO];
         }
       }
-      {                                                                      // shadow: shows how high you are
-        int sy = hy + (int)(camH * k / PLANE_Z), sw = max(6, (int)(40 - ph * 12));
-        if (sy < H) canvas.fillEllipse(W / 2, sy, sw, max(2, sw / 5), (uint16_t)0x2104);
+      auto toScreen = [&](float sxu, float syu, int &X, int &Y) {             // un-rolled -> rolled screen
+        X = (int)(cx + (sxu - cx) * cr - (syu - cy) * sr);
+        Y = (int)(cy + (sxu - cx) * sr + (syu - cy) * cr);
+      };
+      { int X, Y; toScreen(cx, hy + camHk / PLANE_Z, X, Y);                   // shadow shows your height
+        int sw = max(5, (int)(40 - ph * 6));
+        if (Y < H + 10) canvas.fillEllipse(X, Y, sw, max(2, sw / 5), (uint16_t)0x2104); }
+      int order[NO]; float zs[NO], xs[NO];
+      for (int i = 0; i < NO; i++) {
+        float du = deltaU(obj[i].u - pu), dv = deltaV(obj[i].v - pv);
+        zs[i] = du * fu + dv * fv; xs[i] = du * ru + dv * rv; order[i] = i;
       }
-      int order[NO];
-      for (int i = 0; i < NO; i++) order[i] = i;
-      std::sort(order, order + NO, [&](int a, int b) { return obj[a].z > obj[b].z; });
+      std::sort(order, order + NO, [&](int a, int b) { return zs[a] > zs[b]; });
       for (int i : order) {
         auto &o = obj[i];
-        if (o.z < 0.7f || o.z > FLY_FAR + 8) continue;
-        float sc = k * FLY_NEAR / o.z;
-        int sx = (int)(W / 2 + (o.x - px) * sc), sy = (int)(hy + (camH - o.h) * sc);
-        if (sx < -80 || sx > W + 80 || sy < -80 || sy > H + 80) continue;
+        if (zs[i] < 0.7f || zs[i] > FLY_FAR + 10 || o.h < 0) continue;
+        float sc = k / zs[i];
+        int sx, sy; toScreen(cx + xs[i] * sc, hy + (camH - o.h) * sc, sx, sy);
+        if (sx < -90 || sx > W + 90 || sy < -90 || sy > H + 90) continue;
         if (o.kind == 0) {
-          int r = (int)(0.38f * sc), th = max(1, (int)(0.05f * sc));
-          for (int t = 0; t < th; t++) canvas.drawCircle(sx, sy, r - t, o.done ? TFT_GREEN : TFT_ORANGE);
+          int r = (int)(0.38f * sc), t = max(1, (int)(0.05f * sc));
+          for (int j = 0; j < t; j++) canvas.drawCircle(sx, sy, r - j, o.done ? TFT_GREEN : TFT_ORANGE);
         } else if (o.kind == 1) {
           drawStar(sx, sy, max(2, (int)(0.12f * sc)), TFT_GOLD);
         } else if (o.kind == 2) {
           float flap = sinf(millis() / 90.0f + i) * 0.5f, s = 0.14f * sc;
-          fillBar(sx - s * 0.5f, sy, s * 0.5f, max(1.0f, s * 0.12f), 0.4f + flap, 0x2104);
-          fillBar(sx + s * 0.5f, sy, s * 0.5f, max(1.0f, s * 0.12f), -0.4f - flap, 0x2104);
+          fillBar(sx - s * 0.5f, sy, s * 0.5f, max(1.0f, s * 0.12f), 0.4f + flap + roll, 0x2104);
+          fillBar(sx + s * 0.5f, sy, s * 0.5f, max(1.0f, s * 0.12f), -0.4f - flap + roll, 0x2104);
         } else {
-          int r = max(2, (int)(0.25f * sc));
+          int r = max(2, (int)(0.45f * sc));
           canvas.fillCircle(sx - r, sy, r, TFT_WHITE); canvas.fillCircle(sx + r, sy, r, TFT_WHITE);
           canvas.fillCircle(sx, sy - r / 2, r + r / 3, TFT_WHITE);
         }
       }
+      if (fog > 0.15f) {                                                      // inside the cloud layer
+        int stepY = fog > 0.75f ? 1 : fog > 0.45f ? 2 : 3;
+        for (int y = (millis() / 40) % stepY; y < H; y += stepY) canvas.drawFastHLine(0, y, W, TFT_WHITE);
+      }
       bool blink = millis() < hurtUntil && (millis() / 100) % 2;
-      int planeY = hy + (int)(CAM_UP * k / PLANE_Z) - 4;
-      if (!blink) drawPlane(W / 2, planeY, airborne ? steer * 0.5f : 0, airborne ? climb : 0, !airborne || ph < 0.4f, boost);
+      if (!blink) {
+        int X, Y; toScreen(cx, hy + CAM_UP * k / PLANE_Z - 4, X, Y);
+        drawPlane(X, Y, B * 0.4f, phase == 1 ? climb : 0, phase != 1 || ph < 0.6f, boost);
+      }
 
+      // --- HUD: score, altitude, lives, compass with an arrow home to the airport ---
       int score = (int)(dist * 2) + bonus;
       canvas.setFont(&fonts::FreeSansBold9pt7b);
       canvas.setTextDatum(top_left);
       canvas.setTextColor(TFT_WHITE);
       canvas.drawString(String(score), 6, 4);
+      canvas.setFont(&fonts::Font0);
+      canvas.drawString(String((int)((ph - GROUND_H) * 1000 / 50) * 50) + " ft", 6, 24);
       for (int i = 0; i < lives; i++) canvas.fillCircle(W - 12 - i * 16, 12, 5, TFT_RED);
-      canvas.fillRect(W - 10, 30, 5, 60, 0x4208);                            // altitude bar
-      canvas.fillRect(W - 10, 30 + (int)(60 * (1 - (ph - GROUND_H) / (2.2f - GROUND_H))), 5, 4, TFT_WHITE);
-      if (airborne && ph < 0.45f && (millis() / 250) % 2) hint = "PULL UP!";
+      {
+        int ccx = W / 2, ccy = 17, cr2 = 13;
+        canvas.fillCircle(ccx, ccy, cr2, (uint16_t)0x2945);
+        canvas.drawCircle(ccx, ccy, cr2, TFT_WHITE);
+        float na = -th;                                                       // north relative to the nose
+        canvas.setTextDatum(middle_center);
+        canvas.drawString("N", ccx + (int)(sinf(na) * (cr2 - 5)), ccy - (int)(cosf(na) * (cr2 - 5)));
+        float du = deltaU(RWY_U - pu), dv = deltaV((RWY_V0 + RWY_V1) / 2 - pv);
+        float ha = atan2f(du * ru + dv * rv, du * fu + dv * fv);              // home, relative to the nose
+        int hx = ccx + (int)(sinf(ha) * (cr2 + 6)), hy2 = ccy - (int)(cosf(ha) * (cr2 + 6));
+        canvas.fillTriangle(hx + (int)(sinf(ha) * 5), hy2 - (int)(cosf(ha) * 5),
+                            hx + (int)(cosf(ha) * 4), hy2 + (int)(sinf(ha) * 4),
+                            hx - (int)(cosf(ha) * 4), hy2 - (int)(sinf(ha) * 4), TFT_YELLOW);
+      }
+      if (lowWarn && (millis() / 250) % 2) hint = "PULL UP!";
+      if (msg && millis() < msgUntil) hint = msg;
       if (hint) {
+        canvas.setFont(&fonts::FreeSansBold9pt7b);
         canvas.setTextDatum(top_center);
-        canvas.setTextColor(TFT_BLACK); canvas.drawString(hint, W / 2 + 1, 33);
-        canvas.setTextColor(TFT_WHITE); canvas.drawString(hint, W / 2, 32);
+        canvas.setTextColor(TFT_BLACK); canvas.drawString(hint, W / 2 + 1, 41);
+        canvas.setTextColor(TFT_WHITE); canvas.drawString(hint, W / 2, 40);
       }
       canvas.pushSprite(0, 0);
-      delay(5);
       if (lives == 0) {
         stopFlySounds();
         bool record = score > best;
@@ -858,8 +935,9 @@ static void runPlane() {
         canvas.setTextColor(TFT_WHITE);
         canvas.drawString(String("Score: ") + score, W / 2, H / 2);
         canvas.setFont(&fonts::FreeSans9pt7b);
-        canvas.drawString(String("Rings: ") + rings + "   Best: " + best, W / 2, H / 2 + 30);
-        canvas.drawString("OK: again   hold < + >: menu", W / 2, H - 20);
+        canvas.drawString(String("Rings: ") + rings + "  Landings: " + landings, W / 2, H / 2 + 28);
+        canvas.drawString(String("Best: ") + best, W / 2, H / 2 + 50);
+        canvas.drawString("OK: again   hold < + >: menu", W / 2, H - 16);
         canvas.pushSprite(0, 0);
         if (record) { const float n[] = {784, 988, 1175, 1568}; for (float f : n) { beep(f, 110); delay(130); } }
         else { beep(392, 150); delay(170); beep(262, 300); }

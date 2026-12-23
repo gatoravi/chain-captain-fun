@@ -12,7 +12,7 @@ The launcher is a carousel styled after the factory UI. ◀/▶ choose, OK start
 | Tilt Maze | Tilt to roll a ball through random mazes that grow each level |
 | Star Catcher | Tilt to catch stars and dodge rocks; high score kept in NVS |
 | Road Racer | Pseudo-3D road with analog tilt steering, traffic and stars; OK honks |
-| Sky Flyer | Take off from a runway and fly over a cartoon map of New York: tilt to bank, tilt back/forward to pitch the nose up/down, hold OK to boost. Fly through rings, dodge birds, don't hit the ground |
+| Sky Flyer | Free flight over a cartoon New York: take off from the airport in Queens, tilt to bank and turn (the view rolls), tilt back/forward to pitch the nose up/down, hold OK to boost. Climb through the clouds, fly through rings, dodge birds, and land back on the runway (follow the yellow arrow on the compass) |
 | Echo | Record 3 s and play it back in 5 voices: Normal, Chipmunk, Monster, Giant, Backwards |
 | TV Remote | Learns buttons from your TV's remote (hold a button 2 s, then press the real remote at it) and sends them: OK = Power, ◀/▶ = Volume |
 
