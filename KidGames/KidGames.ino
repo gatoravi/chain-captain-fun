@@ -476,7 +476,7 @@ static void runRace() {
 // map texture in PSRAM (mode-7 style), written straight into the sprite buffer.
 static const float FLY_FAR = 16.0f, CAM_UP = 0.35f, PLANE_Z = 1.1f;
 static const float GROUND_H = 0.15f, CEILING = 6.0f, CLOUD_LO = 3.0f, CLOUD_HI = 3.6f;
-static const float PITCH_SIGN = 1.0f;     // flip to -1.0f if tilting forward climbs instead of dives
+static const float PITCH_SIGN = -1.0f;    // +1 made tilting back dive on the device (reported 2026-12-22)
 static const float RWY_U = 5.95f, RWY_V0 = 23.5f, RWY_V1 = 32.5f, RWY_HALF = 0.35f;  // the runway
 static const float U_SPAN = 32.0f, V_SPAN = 40.0f;  // map covers u -16..16, v 0..40, then repeats
 static const int TEX = 512;                          // texture is TEX x TEX
@@ -705,7 +705,11 @@ static void runPlane() {
       float ax, ay, az;
       readAccel(ax, ay, az);
       float steer = constrain((ax - nx) * -2.2f, -1.0f, 1.0f);              // same sign as Road Racer
-      float pitch = constrain((ay - ny) * 2.2f * PITCH_SIGN, -1.0f, 1.0f);  // + = nose up (tilt back)
+      // Forward/back tilt as an angle around the screen's x axis, relative to how it was held at the start
+      // (or at the last re-level), so it works the same held flat, upright or anywhere in between.
+      float dAng = atan2f(ay, az) - atan2f(ny, nz);
+      if (dAng > PI) dAng -= 2 * PI; else if (dAng < -PI) dAng += 2 * PI;
+      float pitch = constrain(dAng * 1.8f * PITCH_SIGN, -1.0f, 1.0f);       // + = nose up (tilt back)
       float fu = sinf(th), fv = cosf(th), ru = cosf(th), rv = -sinf(th);
       float planeU = pu + fu * PLANE_Z, planeV = pv + fv * PLANE_Z;
       uint8_t under = groundAt(planeU, planeV);
