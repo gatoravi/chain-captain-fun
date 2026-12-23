@@ -1,11 +1,10 @@
-// KidGames for M5Stack Chain Captain: launcher with Tilt Maze, Star Catcher, Road Racer, Sky Flyer, Echo and ABC games.
+// KidGames for M5Stack Chain Captain: launcher with Tilt Maze, Star Catcher, Road Racer, Sky Flyer and Echo.
 // Buttons (as printed on the case): OK (G1) = select, PREV (G4) / NEXT (G5) = choose / option.
 // Hold PREV+NEXT together: in a game = back to menu, on the launcher = sleep. 2 min idle on battery = sleep.
 // Any front button wakes it. The red button is NOT used by this code: on the Captain, holding it
 // makes the M5PM1 enter download mode (black screen, green LED), so kids should never need it.
 #include <M5Unified.h>
 #include <Preferences.h>
-#include "alphabet_audio.h"
 
 // M5Unified maps G1->BtnA, G4->BtnB, G5->BtnC on the Chain Captain.
 #define BtnOk   M5.BtnA
@@ -623,122 +622,6 @@ static void runPlane() {
   }
 }
 
-// ---------- Alphabet (Learn + Quiz), voice clips from Piper TTS in alphabet_audio.h ----------
-static const uint16_t ABC_COLORS[] = {0xE8E4, 0xFC60, 0x2E8B, 0x2B5F, 0x901F, 0xF81F, 0x07FF, 0xFD20};
-
-static void sayClip(const uint8_t *d, size_t n) {
-  M5.Speaker.playRaw(d, n, 16000, false, 1, 0, true);
-}
-static void waitSpeech() {
-  while (M5.Speaker.isPlaying()) { M5.update(); if (comboHeld()) { M5.Speaker.stop(); return; } delay(5); }
-}
-
-static void drawLetterCard(int L) {
-  uint16_t bg = ABC_COLORS[L % 8];
-  canvas.fillScreen(bg);
-  canvas.setTextColor(TFT_WHITE);
-  canvas.setTextDatum(middle_center);
-  canvas.setFont(&fonts::FreeSansBold24pt7b);
-  canvas.setTextSize(2);
-  char big[3] = {(char)('A' + L), (char)('a' + L), 0};
-  canvas.drawString(big, W / 2, 105);  // just the letter, no word underneath
-  canvas.setTextSize(1);
-  for (int i = 0; i < 26; i++)  // progress: which letter of 26
-    canvas.fillCircle(14 + i * 8.5f, 210, i == L ? 4 : 2, i <= L ? TFT_WHITE : 0x8410);
-  canvas.setFont(&fonts::Font0);
-  canvas.setTextDatum(bottom_center);
-  canvas.drawString("< >  letters    OK: again", W / 2, H - 4);
-  canvas.pushSprite(0, 0);
-}
-
-static void runAbcLearn() {
-  int L = 0;
-  waitRelease();
-  drawLetterCard(L); sayClip(snd_learn[L], snd_learn_len[L]);
-  while (true) {
-    M5.update();
-    if (holdBack()) { M5.Speaker.stop(); waitRelease(); return; }
-    int nl = L;
-    if (BtnNext.wasClicked()) nl = (L + 1) % 26;
-    if (BtnPrev.wasClicked()) nl = (L + 25) % 26;
-    if (nl != L || BtnOk.wasClicked()) {
-      L = nl;
-      drawLetterCard(L);
-      sayClip(snd_learn[L], snd_learn_len[L]);
-    }
-    delay(10);
-  }
-}
-
-static void drawQuiz(const int *opt, int sel, int stars, int wrongIdx, bool won) {
-  canvas.fillScreen((uint32_t)0xFFF4D6);
-  canvas.setTextDatum(top_center);
-  canvas.setFont(&fonts::FreeSansBold12pt7b);
-  canvas.setTextColor((uint32_t)0x6B4D2B);
-  canvas.drawString("Find the letter!", W / 2, 10);
-  for (int i = 0; i < 3; i++) {
-    int x = 10 + i * 76, y = 60;
-    uint32_t c = (won && i == sel) ? 0x46A758 : (i == wrongIdx ? 0xE5484D : 0xFFFFFF);
-    if (i == sel) canvas.fillSmoothRoundRect(x - 4, y - 4, 72, 112, 16, (uint32_t)0xFFB224);
-    canvas.fillSmoothRoundRect(x, y, 64, 104, 12, c);
-    canvas.setFont(&fonts::FreeSansBold24pt7b);
-    canvas.setTextDatum(middle_center);
-    canvas.setTextColor(c == 0xFFFFFF ? ABC_COLORS[opt[i] % 8] : TFT_WHITE);
-    char t[2] = {(char)('A' + opt[i]), 0};
-    canvas.drawString(t, x + 32, y + 52);
-  }
-  for (int i = 0; i < min(stars, 10); i++) drawStar(24 + i * 21, 196, 8, TFT_GOLD);
-  canvas.setFont(&fonts::Font0);
-  canvas.setTextDatum(bottom_center);
-  canvas.setTextColor((uint32_t)0x6B4D2B);
-  canvas.drawString("< > choose   OK: pick", W / 2, H - 4);
-  canvas.pushSprite(0, 0);
-}
-
-static void runAbcQuiz() {
-  int stars = 0;
-  waitRelease();
-  while (true) {
-    int target = esp_random() % 26, opt[3];
-    int slot = esp_random() % 3;
-    for (int i = 0; i < 3; i++) {
-      if (i == slot) { opt[i] = target; continue; }
-      int r;
-      do { r = esp_random() % 26; } while (r == target || (i > 0 && r == opt[0]) || (i > 1 && r == opt[1]));
-      opt[i] = r;
-    }
-    int sel = 1, wrong = -1;
-    drawQuiz(opt, sel, stars, wrong, false);
-    sayClip(snd_find[target], snd_find_len[target]);
-    while (true) {
-      M5.update();
-      if (holdBack()) { M5.Speaker.stop(); waitRelease(); return; }
-      if (BtnPrev.wasClicked()) { sel = (sel + 2) % 3; drawQuiz(opt, sel, stars, wrong, false); }
-      if (BtnNext.wasClicked()) { sel = (sel + 1) % 3; drawQuiz(opt, sel, stars, wrong, false); }
-      if (BtnOk.wasClicked()) {
-        if (opt[sel] == target) {
-          stars++;
-          drawQuiz(opt, sel, stars, -1, true);
-          int k = esp_random() % 3;
-          if (k == 0) sayClip(SND(ok_0)); else if (k == 1) sayClip(SND(ok_1)); else sayClip(SND(ok_2));
-          waitSpeech();
-          sayClip(snd_learn[target], snd_learn_len[target]);  // reinforce: "Bee is for Ball!"
-          waitSpeech();
-          delay(300);
-          break;
-        }
-        wrong = sel;
-        drawQuiz(opt, sel, stars, wrong, false);
-        sayClip(SND(bad_0)); waitSpeech();
-        sayClip(snd_find[target], snd_find_len[target]);
-        wrong = -1;
-        drawQuiz(opt, sel, stars, wrong, false);
-      }
-      delay(10);
-    }
-  }
-}
-
 // ---------- Echo (voice changer) ----------
 // Mic and speaker share the ES8311 codec, so only one can be running at a time.
 static const uint32_t REC_RATE = 16000, REC_SECS = 3, REC_LEN = REC_RATE * REC_SECS;
@@ -930,22 +813,6 @@ static void iconPlane(int x, int y) {
   canvas.fillCircle(x + 46, y + 28, 7, TFT_WHITE);
   drawPlane(x + 50, y + 56, -0.25f, 0);
 }
-static void iconAbcLearn(int x, int y) {
-  canvas.setFont(&fonts::FreeSansBold24pt7b);
-  canvas.setTextDatum(middle_center);
-  canvas.setTextColor((uint32_t)0xE5484D); canvas.drawString("A", x + 26, y + 34);
-  canvas.setTextColor((uint32_t)0x46A758); canvas.drawString("B", x + 74, y + 34);
-  canvas.setTextColor((uint32_t)0x3E63DD); canvas.drawString("C", x + 50, y + 74);
-}
-static void iconAbcQuiz(int x, int y) {
-  for (int i = 0; i < 3; i++)
-    canvas.fillSmoothRoundRect(x + 4 + i * 32, y + 26, 28, 46, 6, i == 1 ? (uint32_t)0x46A758 : (uint32_t)0xD0D0D0);
-  canvas.setFont(&fonts::FreeSansBold12pt7b);
-  canvas.setTextDatum(middle_center);
-  canvas.setTextColor(TFT_WHITE); canvas.drawString("B", x + 50, y + 49);
-  canvas.setTextColor((uint32_t)0x606060); canvas.drawString("?", x + 18, y + 49); canvas.drawString("?", x + 82, y + 49);
-  drawStar(x + 50, y + 88, 9, TFT_GOLD);
-}
 
 struct Game { const char *name; uint32_t theme; void (*icon)(int, int); void (*run)(); };
 static const Game games[] = {
@@ -954,8 +821,6 @@ static const Game games[] = {
   {"Road Racer", 0xF5C38B, iconRace, runRace},
   {"Sky Flyer", 0x9ED8F5, iconPlane, runPlane},
   {"Echo", 0xD3B4EC, iconEcho, runEcho},
-  {"ABC Learn", 0xF7D774, iconAbcLearn, runAbcLearn},
-  {"ABC Quiz", 0xB7E4A8, iconAbcQuiz, runAbcQuiz},
 };
 static const int NGAMES = sizeof games / sizeof games[0];
 

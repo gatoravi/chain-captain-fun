@@ -3,7 +3,3 @@ build/
 .venv/
 # factory flash dump: private (nvs may hold Wi-Fi credentials), never commit
 backup/
-# Piper voice models (~63 MB each) and intermediate audio; regenerate with tts/gen_alphabet.py
-tts/voices/
-tts/clips/
-tts/samples/
