@@ -25,6 +25,7 @@ static void readAccel(float &x, float &y, float &z) {
 #include <driver/rtc_io.h>
 
 static const uint32_t IDLE_SLEEP_MS = 120000;  // 2 minutes with no buttons and no movement
+static const uint32_t OFF_AFTER_SLEEP_MIN = 20;   // asleep this long = power off completely
 static uint32_t lastActivity = 0;
 
 static bool comboHeld() { return BtnPrev.pressedFor(500) && BtnNext.pressedFor(500); }
@@ -51,6 +52,10 @@ static void goSleep() {
   const uint64_t mask = (1ULL << GPIO_NUM_1) | (1ULL << GPIO_NUM_4) | (1ULL << GPIO_NUM_5);
   for (gpio_num_t g : {GPIO_NUM_1, GPIO_NUM_4, GPIO_NUM_5}) { rtc_gpio_pullup_en(g); rtc_gpio_pulldown_dis(g); }
   esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
+  // Deep sleep still powers the M5PM1, LCD controller, codec and IMU, which drained the battery
+  // overnight. So a timer wakes it after OFF_AFTER_SLEEP_MIN and setup() powers it fully off;
+  // from there a single press of the red button turns it on.
+  esp_sleep_enable_timer_wakeup((uint64_t)OFF_AFTER_SLEEP_MIN * 60 * 1000000ULL);
   esp_deep_sleep_start();
 }
 
@@ -1103,6 +1108,10 @@ void setup() {
   auto cfg = M5.config();
   cfg.pmic_button = false;  // red button unused (see top of file)
   M5.begin(cfg);
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {  // slept OFF_AFTER_SLEEP_MIN untouched
+    M5.Display.setBrightness(0);
+    M5.Power.powerOff();                                          // red button turns it back on
+  }
   M5.Display.setBrightness(160);
   M5.Speaker.setVolume(70);  // 0-255; was 140, too loud
   W = M5.Display.width();

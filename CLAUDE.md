@@ -1,4 +1,6 @@
-# KidGames (M5Stack Chain Captain)
+# Chain Captain Fun (KidGames for the M5Stack Chain Captain)
+
+GitHub: gatoravi/chain-captain-fun (renamed from kidgames-chain-captain on 2026-12-22).
 
 - Build: `./build.sh`; build and flash: `./build.sh upload` (finds the port on Linux and macOS; `PORT=` overrides).
   Toolchain versions are pinned in README.md; don't upgrade them casually.

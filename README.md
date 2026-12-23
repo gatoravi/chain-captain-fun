@@ -1,4 +1,5 @@
-# KidGames for the M5Stack Chain Captain
+# Chain Captain Fun
+
 
 Arduino firmware with games and toys for kids on the [M5Stack Chain Captain](https://docs.m5stack.com/en/chain/Chain_Captain)
 (ESP32-S3, 16 MB flash, 8 MB PSRAM, 240×240 LCD, BMI270 IMU, ES8311 audio).
@@ -16,7 +17,8 @@ The launcher is a carousel styled after the factory UI. ◀/▶ choose, OK start
 | Echo | Record 3 s and play it back in 5 voices: Normal, Chipmunk, Monster, Giant, Backwards |
 
 **Controls:** hold ◀+▶ to leave a game; on the launcher, ◀+▶ means sleep. After 2 minutes idle on battery it
-deep-sleeps; any front button wakes it. The red power button isn't used: holding it puts the Captain
+deep-sleeps; any front button wakes it. After 20 minutes asleep it powers off completely (deep sleep
+still drains the battery), and then a single press of the red button turns it on. The red power button isn't used: holding it puts the Captain
 into download mode (black screen, green LED). Double-press it to turn off, single-press to turn on.
 
 ## Build
