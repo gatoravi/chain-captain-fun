@@ -6,7 +6,7 @@
 # The board def defaults to 4MB flash; the Captain has 16MB, so pick app3M_fat9M_16MB explicitly.
 set -e
 cd "$(dirname "$0")"
-FQBN="m5stack:esp32:m5stack_chain_captain:PartitionScheme=app3M_fat9M_16MB"
+FQBN="m5stack:esp32:m5stack_chain_captain:PartitionScheme=app3M_fat9M_16MB,USBMode=hwcdc,CDCOnBoot=cdc"
 find_port() {
   # Serial port: PORT=... overrides; otherwise /dev/ttyACM0 on Linux, /dev/cu.usbmodem* on macOS.
   if [ -z "$PORT" ]; then
@@ -22,7 +22,9 @@ if [ "$1" = "data" ]; then
   "$ESPTOOL" --chip esp32s3 --port "$PORT" --baud 921600 write-flash 0x610000 build/phrases.bin
   exit 0
 fi
-~/.local/bin/arduino-cli compile -b "$FQBN" --build-property build.flash_size=16MB --output-dir build KidGames
+# Sky Flyer lives in its own repo, included as a git submodule
+[ -f lib/sky-flyer/src/SkyFlyer.h ] || git submodule update --init lib/sky-flyer
+~/.local/bin/arduino-cli compile -b "$FQBN" --build-property build.flash_size=16MB --library lib/sky-flyer --output-dir build KidGames
 if [ "$1" = "upload" ]; then
   find_port
   ~/.local/bin/arduino-cli upload -b "$FQBN" -p "$PORT" --input-dir build KidGames

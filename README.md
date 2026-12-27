@@ -12,7 +12,7 @@ The launcher is a carousel styled after the factory UI. ◀/▶ choose, OK start
 | Tilt Maze | Tilt to roll a ball through random mazes that grow each level |
 | Star Catcher | Tilt to catch stars and dodge rocks; high score kept in NVS |
 | Road Racer | Pseudo-3D road with analog tilt steering, traffic and stars; OK honks |
-| Sky Flyer | Free flight over a cartoon New York: take off from the airport in Queens, tilt to bank and turn (the view rolls), tilt forward to climb and back to dive, hold OK to boost. Weave between 3D skyscrapers (One WTC, Empire State, Chrysler, 432 Park, Midtown and downtown towers), climb through the clouds, fly through rings, dodge birds, and land back on the runway (follow the yellow arrow on the compass) |
+| Sky Flyer | Free flight over a cartoon New York or the real San Francisco Bay Area (pick a map with ◀ ▶). Tilt to bank and turn, tilt forward to climb and back to dive, hold OK to boost. Fly past the Golden Gate and Bay bridges, the SF skyline and Sutro Tower, or the Manhattan skyscrapers; fly through rings, dodge birds, and land on a runway (follow the yellow compass arrow). Speed and altitude dials, ▶ = mini-map. Its own repo: [gatoravi/sky-flyer](https://github.com/gatoravi/sky-flyer), included here as a git submodule |
 | Echo | Record 3 s and play it back in 5 voices: Normal, Chipmunk, Monster, Giant, Backwards |
 | Parrot | Talk to it and it answers with a random phrase in French, Japanese, Italian, Hindi or Chinese, showing the language and flag, the phrase in its own script, a pronunciation guide and the English meaning. Hold OK to choose one language (or Random); ◀ says it again, ▶ says it slowly |
 | TV Remote | Learns buttons from your TV's remote (hold a button 2 s, then press the real remote at it) and sends them: OK = Power, ◀/▶ = Volume |
@@ -33,6 +33,9 @@ Use these exact versions; newer ones may not compile the same.
 | arduino-cli | 1.6.1, in `~/.local/bin` (official release tarball) |
 | Board package | `m5stack:esp32@3.3.10` |
 | Libraries | `M5Unified@0.3.1`, `M5GFX@0.3.1` |
+
+Sky Flyer is a git submodule, so clone with `git clone --recursive`, or run
+`git submodule update --init` in an existing clone (`build.sh` does this for you if it's missing).
 
 One-time setup (Linux or macOS):
 
@@ -63,9 +66,7 @@ board definition defaults to 4 MB with a 1.25 MB app partition, and the Captain 
 
 ## Sounds
 
-The Sky Flyer engine is a real propeller recording (credits in `sounds/CREDITS.md`). To add or change a
-recorded sound, put the file in `sounds/`, list it in `sounds/make_sounds.py`, and run
-`python3 sounds/make_sounds.py` to regenerate `KidGames/sounds.h`. Other sounds are synthesised in code.
+All sounds are synthesised in code (the Sky Flyer engine too, in the sky-flyer repo).
 
 ## Parrot phrases
 

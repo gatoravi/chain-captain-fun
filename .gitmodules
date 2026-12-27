@@ -1,0 +1,3 @@
+[submodule "lib/sky-flyer"]
+	path = lib/sky-flyer
+	url = https://github.com/gatoravi/sky-flyer.git
