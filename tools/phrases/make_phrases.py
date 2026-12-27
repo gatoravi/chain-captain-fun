@@ -22,7 +22,8 @@ File layout (little-endian):
   ADPCM clip: i16 first_sample, u8 step_index(0), u8 0, then nibbles (low nibble = earlier sample)
   mu-law clip: one byte per sample
   (v2: codecs = 1 bit per clip, 1 = mu-law else ADPCM; v1: 16 kHz, all ADPCM)
-Device language numbers (lang byte): 0 fr, 1 ja, 2 it, 3 hi, 4 zh, 5 es, 6 ru.
+Device language numbers (lang byte): 0 fr, 1 ja, 2 it, 3 hi, 4 zh, 5 es, 6 ru, 7 en. English cards have only
+the sentence (the English card is a blank 1-px strip).
 """
 import array
 import hashlib
@@ -45,15 +46,16 @@ RATE = 22050
 SLOW_WPM = 110
 CARD_W = 232
 # device order (lang byte) and the macOS voice for each language
-DEVICE_LANGS = ["fr", "ja", "it", "hi", "zh", "es", "ru"]
-VOICE = {"fr": "Thomas", "ja": "Kyoko", "it": "Alice", "hi": "Lekha", "zh": "Tingting", "es": "Paulina", "ru": "Milena"}
+DEVICE_LANGS = ["fr", "ja", "it", "hi", "zh", "es", "ru", "en"]
+VOICE = {"fr": "Thomas", "ja": "Kyoko", "it": "Alice", "hi": "Lekha", "zh": "Tingting", "es": "Paulina", "ru": "Milena",
+         "en": "Samantha"}
 NATIVE_FONT = {"fr": ("HelveticaNeue-Bold", 22), "it": ("HelveticaNeue-Bold", 22), "es": ("HelveticaNeue-Bold", 22),
                "ru": ("HelveticaNeue-Bold", 22), "ja": ("HiraginoSans-W6", 22), "zh": ("PingFangSC-Semibold", 24),
-               "hi": ("KohinoorDevanagari-Semibold", 23)}
+               "hi": ("KohinoorDevanagari-Semibold", 23), "en": ("HelveticaNeue-Bold", 24)}
 PRON_FONT = ("HelveticaNeue-Medium", 15)
 EN_FONT = ("HelveticaNeue-Medium", 17)
 NAT_MAX_H, EN_MAX_H = 112, 52            # card heights that fit the 240 px screen with the header and footer
-BITRATES = [32000, 24000, 20000, 16000]
+BITRATES = [32000, 24000, 20000, 18000, 16000]
 
 STEP = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
         107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
@@ -168,9 +170,10 @@ def render_cards(items):
         jobs = []
         for i, lang, text, pron, en in todo:
             nf, f = NATIVE_FONT[lang], scale[i]
-            jobs.append({"out": str(CACHE / f"card{i}_nat.pgm"), "width": CARD_W, "blocks": [
-                {"text": text, "font": nf[0], "size": round(nf[1] * f, 1), "gap": 6},
-                {"text": pron, "font": PRON_FONT[0], "size": round(PRON_FONT[1] * f, 1), "gap": 0}]})
+            blocks = [{"text": text, "font": nf[0], "size": round(nf[1] * f, 1), "gap": 6}]
+            if pron:
+                blocks.append({"text": pron, "font": PRON_FONT[0], "size": round(PRON_FONT[1] * f, 1), "gap": 0})
+            jobs.append({"out": str(CACHE / f"card{i}_nat.pgm"), "width": CARD_W, "blocks": blocks})
             jobs.append({"out": str(CACHE / f"card{i}_en.pgm"), "width": CARD_W, "blocks": [
                 {"text": en, "font": EN_FONT[0], "size": round(EN_FONT[1] * min(1.0, f + 0.1), 1), "gap": 0}]})
         jf = CACHE / "jobs.json"
@@ -193,7 +196,10 @@ def main():
     items = []                                      # (index, lang, text, pron, en)
     for p in book["phrases"]:
         for lang in DEVICE_LANGS:
-            items.append((len(items), lang, p[lang]["text"], p[lang]["pron"], p["en"]))
+            if lang == "en":                        # English: the sentence itself, no guide or translation
+                items.append((len(items), lang, p["en"], "", ""))
+            else:
+                items.append((len(items), lang, p[lang]["text"], p[lang]["pron"], p["en"]))
     CACHE.mkdir(parents=True, exist_ok=True)
 
     # 1. cards (shrunk to fit)

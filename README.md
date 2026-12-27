@@ -14,7 +14,7 @@ The launcher is a carousel styled after the factory UI. ◀/▶ choose, OK start
 | Road Racer | Pseudo-3D road with analog tilt steering, traffic and stars; OK honks |
 | Sky Flyer | Free flight over a cartoon New York or the real San Francisco Bay Area (pick a map with ◀ ▶). Tilt to bank and turn, tilt forward to climb and back to dive, hold OK to boost. Fly past the Golden Gate and Bay bridges, the SF skyline and Sutro Tower, or the Manhattan skyscrapers; fly through rings, dodge birds, and land on a runway (follow the yellow compass arrow). Speed and altitude dials, ▶ = mini-map. Its own repo: [gatoravi/sky-flyer](https://github.com/gatoravi/sky-flyer), included here as a git submodule |
 | Echo | Record 3 s and play it back in 5 voices: Normal, Chipmunk, Monster, Giant, Backwards |
-| Parrot | Talk to it and it answers with a random sentence in French, Spanish, Italian, Russian, Japanese, Chinese or Hindi (350 in all), showing the language and flag, the sentence in its own script, a pronunciation guide and the English meaning, at 80% volume. Hold OK to choose one language (or Random); ◀ says it again, ▶ says it slowly |
+| Parrot | Talk to it and it answers with a random sentence in English, French, Spanish, Italian, Russian, Japanese, Chinese or Hindi (400 in all), showing the language and flag, the sentence in its own script, a pronunciation guide and the English meaning, at 80% volume. Hold OK to choose one language (or Random); ◀ says it again, ▶ says it slowly |
 | TV Remote | Learns buttons from your TV's remote (hold a button 2 s, then press the real remote at it) and sends them: OK = Power, ◀/▶ = Volume |
 | Sleep | Sleep now: screen, sound, IR and ports off; any front button wakes it |
 
@@ -76,7 +76,7 @@ meaning. To add or fix sentences, edit the phrasebook, push it, then `git pull` 
 On a Mac:
 
 ```
-./build.sh phrases   # speak every sentence with the macOS voices (Thomas, Paulina, Alice, Milena, Kyoko,
+./build.sh phrases   # speak every sentence with the macOS voices (Samantha, Thomas, Paulina, Alice, Milena, Kyoko,
                      # Tingting, Lekha; Premium/Enhanced versions are used if downloaded), render the text
                      # cards with CoreText (tools/phrases/render_cards.swift), pack build/phrases.bin
 ./build.sh data      # flash build/phrases.bin into the ffat partition at 0x610000

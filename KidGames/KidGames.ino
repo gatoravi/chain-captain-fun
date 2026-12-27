@@ -835,7 +835,7 @@ static void runTvRemote() {
 
 // ---------- Parrot (talk to it; it answers with a random phrase in a random language) ----------
 // Hands-free: an energy VAD waits for you to talk and stop, then a random language (French, Japanese, Italian,
-// Hindi, Chinese, Spanish, Russian) and phrase is spoken. The screen shows the language, its flag, the phrase in its own script,
+// Hindi, Chinese, Spanish, Russian, English) and phrase is spoken. The screen shows the language, its flag, the phrase in its own script,
 // a pronunciation guide and the English meaning. Clips and text cards come from build/phrases.bin
 // (tools/phrases/make_phrases.py), flashed into the ffat partition by ./build.sh data.
 // Buttons: OK = new phrase, hold OK = choose a language (or Random), < = say it again, > = slowly, hold < + > = exit.
@@ -846,9 +846,10 @@ struct __attribute__((packed)) PrtEntry {
   uint32_t clipOff[3], clipN[3], codec;                  // v3: 2 bits per clip (0 ADPCM, 1 mu-law, 2 AAC); v2: 1 bit (mu-law)
 };
 static_assert(sizeof(PrtEntry) == 48, "PrtEntry must match make_phrases.py");
-static const int PRT_NLANG = 7;                          // must match DEVICE_LANGS in make_phrases.py
-static const char *const PRT_LANG[PRT_NLANG] = {"French", "Japanese", "Italian", "Hindi", "Chinese", "Spanish", "Russian"};
-static const uint32_t PRT_BG[PRT_NLANG] = {0x0B2A66, 0x3A3A44, 0x005A2E, 0x8A4A00, 0x8A0E0E, 0x9A1B12, 0x1C3A78};
+static const int PRT_NLANG = 8;                          // must match DEVICE_LANGS in make_phrases.py
+static const char *const PRT_LANG[PRT_NLANG] = {"French", "Japanese", "Italian", "Hindi", "Chinese", "Spanish", "Russian",
+                                                "English"};
+static const uint32_t PRT_BG[PRT_NLANG] = {0x0B2A66, 0x3A3A44, 0x005A2E, 0x8A4A00, 0x8A0E0E, 0x9A1B12, 0x1C3A78, 0x3B2F6B};
 static const uint8_t PRT_VOLUME = 204;                   // Parrot plays at 80% (other games use 70)
 static const uint32_t PRT_GUESS_BG = 0x3C1E5A;
 
@@ -919,9 +920,13 @@ static void drawFlag(int lang, int x, int y) {
             break;
     case 5: canvas.fillRect(x, y, w, h, (uint32_t)0xAA151B);                         // Spain: red, yellow, red
             canvas.fillRect(x, y + h / 4, w, h / 2, (uint32_t)0xF1BF00); break;
-    default: canvas.fillRect(x, y, w, h / 3, TFT_WHITE);                             // Russia: white, blue, red
-             canvas.fillRect(x, y + h / 3, w, h / 3, (uint32_t)0x0039A6);
-             canvas.fillRect(x, y + 2 * h / 3, w, h - 2 * h / 3, (uint32_t)0xD52B1E);
+    case 6: canvas.fillRect(x, y, w, h / 3, TFT_WHITE);                              // Russia: white, blue, red
+            canvas.fillRect(x, y + h / 3, w, h / 3, (uint32_t)0x0039A6);
+            canvas.fillRect(x, y + 2 * h / 3, w, h - 2 * h / 3, (uint32_t)0xD52B1E); break;
+    default:                                                                          // USA: stripes + blue canton
+      for (int i = 0; i < 7; i++) canvas.fillRect(x, y + i * h / 7, w, (i + 1) * h / 7 - i * h / 7, i % 2 ? TFT_WHITE : (uint32_t)0xB22234);
+      canvas.fillRect(x, y, w * 2 / 5, h * 4 / 7, (uint32_t)0x3C3B6E);
+      for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) canvas.drawPixel(x + 2 + c * 4, y + 2 + r * 5, TFT_WHITE);
   }
   canvas.drawRect(x - 1, y - 1, w + 2, h + 2, (uint32_t)0x202020);
 }
@@ -1009,8 +1014,10 @@ static void runParrot() {
         int y = 42;
         drawCard(natPx, e.natW, e.natH, y, bg);
         y += e.natH + 8;
-        canvas.drawFastHLine(30, y - 4, W - 60, blend565(bg, 0xFFFFFF, 6));
-        drawCard(enPx, e.enW, e.enH, y, bg);
+        if (e.enH > 1) {                                  // English entries have no separate translation
+          canvas.drawFastHLine(30, y - 4, W - 60, blend565(bg, 0xFFFFFF, 6));
+          drawCard(enPx, e.enW, e.enH, y, bg);
+        }
       }
       canvas.setFont(&fonts::Font0); canvas.setTextDatum(bottom_center); canvas.setTextColor(blend565(bg, 0xFFFFFF, 11));
       canvas.drawString("< again   > slow   OK new one", W / 2, H - 12);
@@ -1112,7 +1119,7 @@ static void runParrot() {
     play(lastClip, lastSpeed);
   };
 
-  // Hold OK: choose a language (Random or one of the seven), as a 2 x 4 grid; saved in NVS.
+  // Hold OK: choose a language (Random or one of the eight), as a 3 x 3 grid; saved in NVS.
   auto pickLanguage = [&]() {
     const int N = PRT_NLANG + 1;                      // 0 = Random
     int sel = langChoice + 1;
@@ -1126,21 +1133,21 @@ static void runParrot() {
       if (BtnOk.wasClicked()) { langChoice = sel - 1; prefs.putInt("parrot_lang", langChoice); beep(1047, 60); waitRelease(); return; }
       canvas.fillScreen((uint32_t)0x10243A);
       canvas.setTextDatum(top_center); canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_WHITE);
-      canvas.drawString("Choose a language", W / 2, 6);
+      canvas.drawString("Choose a language", W / 2, 4);
       for (int i = 0; i < N; i++) {
-        int col = i % 2, row = i / 2, x = 6 + col * 116, y = 30 + row * 51;
+        int col = i % 3, row = i / 3, x = 4 + col * 78, y = 26 + row * 71;
         bool on = i == sel;
-        canvas.fillSmoothRoundRect(x, y, 112, 47, 8, on ? (uint32_t)0x7ED957 : (uint32_t)0x22384F);
+        canvas.fillSmoothRoundRect(x, y, 76, 67, 8, on ? (uint32_t)0x7ED957 : (uint32_t)0x22384F);
         if (i == 0) {
-          canvas.fillSmoothCircle(x + 26, y + 15, 10, TFT_WHITE);
-          canvas.setTextDatum(middle_center); canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor((uint32_t)0x10243A);
-          canvas.drawString("?", x + 26, y + 16);
+          canvas.fillSmoothCircle(x + 38, y + 20, 13, TFT_WHITE);
+          canvas.setTextDatum(middle_center); canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.setTextColor((uint32_t)0x10243A);
+          canvas.drawString("?", x + 38, y + 21);
         } else {
-          canvas.setClipRect(x + 6, y + 5, 40, 22); drawFlag(i - 1, x + 6, y + 5); canvas.clearClipRect();
+          canvas.setClipRect(x + 16, y + 7, 44, 28); drawFlag(i - 1, x + 16, y + 7); canvas.clearClipRect();
         }
-        canvas.setTextDatum(bottom_left); canvas.setFont(&fonts::FreeSansBold9pt7b);
+        canvas.setTextDatum(bottom_center); canvas.setFont(&fonts::FreeSans9pt7b);
         canvas.setTextColor(on ? (uint32_t)0x10243A : TFT_WHITE);
-        canvas.drawString(i == 0 ? "Random" : PRT_LANG[i - 1], x + 6, y + 45);
+        canvas.drawString(i == 0 ? "Random" : PRT_LANG[i - 1], x + 38, y + 63);
       }
       canvas.pushSprite(0, 0);
       delay(15);
