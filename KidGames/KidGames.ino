@@ -1461,10 +1461,10 @@ static void runTvRemote() {
 // (tools/phrases/make_phrases.py), flashed into the ffat partition by ./build.sh data.
 // Buttons: OK = new phrase, hold OK = choose a language (or Random), < = say it again, > = slowly, hold < + > = exit.
 struct __attribute__((packed)) PrtEntry {
-  uint8_t lang, nNormal; uint16_t r0;
+  uint8_t lang, nNormal; uint16_t rate;                  // rate: v2 sample rate (v1: 0 = 16 kHz)
   uint16_t natW, natH; uint32_t natOff;
   uint16_t enW, enH; uint32_t enOff;
-  uint32_t clipOff[3], clipN[3], r1;
+  uint32_t clipOff[3], clipN[3], codec;                  // codec: bit i = clip i is mu-law (else IMA ADPCM)
 };
 static_assert(sizeof(PrtEntry) == 48, "PrtEntry must match make_phrases.py");
 static const char *const PRT_LANG[5] = {"French", "Japanese", "Italian", "Hindi", "Chinese"};
@@ -1492,6 +1492,13 @@ static void adpcmDecode(const uint8_t *src, int16_t *dst, uint32_t n) {
     idx = constrain(idx + ADPCM_IDX[code & 7], 0, 88);
     dst[i] = (int16_t)pred;
   }
+}
+
+static int16_t ulawToLinear(uint8_t u) {                // G.711 mu-law, same as Python's audioop
+  u = ~u;
+  int t = ((u & 0x0F) << 3) + 0x84;
+  t <<= (u & 0x70) >> 4;
+  return (u & 0x80) ? (0x84 - t) : (t - 0x84);
 }
 
 static uint16_t blend565(uint32_t bg, uint32_t fg, int a) {  // a = 0..15
@@ -1555,9 +1562,9 @@ static void runParrot() {
   if (part && esp_partition_read(part, 0, hdr, 16) == ESP_OK && !memcmp(hdr, "PRT1", 4)) count = hdr[6] | (hdr[7] << 8);
   PrtEntry *idx = count ? (PrtEntry *)ps_malloc(count * sizeof(PrtEntry)) : nullptr;
   if (idx && esp_partition_read(part, 16, idx, count * sizeof(PrtEntry)) != ESP_OK) count = 0;
-  const uint32_t MAXN = 16000 * 12;                                                   // 12 s clips at most
+  const uint32_t MAXN = 22050 * 12;                                                   // 12 s clips at most
   int16_t *pcm = (int16_t *)ps_malloc(MAXN * 2);
-  uint8_t *raw = (uint8_t *)ps_malloc(MAXN / 2 + 8);
+  uint8_t *raw = (uint8_t *)ps_malloc(MAXN + 8);                                      // mu-law: 1 byte/sample
   uint8_t *natPx = (uint8_t *)ps_malloc(232 * 260 / 2), *enPx = (uint8_t *)ps_malloc(232 * 120 / 2);
   if (!count || !pcm || !raw || !natPx || !enPx) {
     canvas.fillScreen(TFT_BLACK);
@@ -1639,11 +1646,17 @@ static void runParrot() {
     const PrtEntry &e = idx[cur];
     uint32_t n = min(e.clipN[c], MAXN);
     if (!n) return;
-    esp_partition_read(part, e.clipOff[c], raw, 4 + (n + 1) / 2);
-    adpcmDecode(raw, pcm, n);
+    uint32_t rate = e.rate ? e.rate : 16000;
+    if (e.codec & (1u << c)) {                          // mu-law
+      esp_partition_read(part, e.clipOff[c], raw, n);
+      for (uint32_t i = 0; i < n; i++) pcm[i] = ulawToLinear(raw[i]);
+    } else {                                            // IMA ADPCM
+      esp_partition_read(part, e.clipOff[c], raw, 4 + (n + 1) / 2);
+      adpcmDecode(raw, pcm, n);
+    }
     M5.Mic.end();
     M5.Speaker.begin();
-    M5.Speaker.playRaw(pcm, n, (uint32_t)(16000 * speed), false, 1, 0, true);
+    M5.Speaker.playRaw(pcm, n, (uint32_t)(rate * speed), false, 1, 0, true);
     while (M5.Speaker.isPlaying()) {
       M5.update(); lastActivity = millis();
       if (comboHeld()) { M5.Speaker.stop(); break; }
