@@ -16,12 +16,12 @@ The launcher is a carousel styled after the factory UI. ◀/▶ choose, OK start
 | Echo | Record 3 s and play it back in 5 voices: Normal, Chipmunk, Monster, Giant, Backwards |
 | Parrot | Talk to it and it answers with a random phrase in French, Japanese, Italian, Hindi or Chinese, showing the language and flag, the phrase in its own script, a pronunciation guide and the English meaning. Hold OK to choose one language (or Random); ◀ says it again, ▶ says it slowly |
 | TV Remote | Learns buttons from your TV's remote (hold a button 2 s, then press the real remote at it) and sends them: OK = Power, ◀/▶ = Volume |
-| Sleep | Power off now. On battery it cuts power completely (red button turns it on); on USB it sleeps until a front button is pressed |
+| Sleep | Sleep now: screen, sound, IR and ports off; any front button wakes it |
 
 **Controls:** hold ◀+▶ to leave a game; on the launcher, ◀+▶ means sleep. After 2 minutes idle on battery it
-deep-sleeps; any front button wakes it. After 10 minutes asleep it powers off completely (deep sleep
-still drains the battery), and then a single press of the red button turns it on. If the power chip can't cut
-power (on USB), it sleeps until a front button is pressed instead of getting stuck with a dark screen. The red power button isn't used: holding it puts the Captain
+deep-sleeps; any front button wakes it. Sleep switches off the screen, sound chip, IR and ports. It never uses the power chip's software
+shutdown: on USB that left the screen dark with the green LED on, and on battery the red button then
+wouldn't start it again. The red power button isn't used: holding it puts the Captain
 into download mode (black screen, green LED). Double-press it to turn off, single-press to turn on.
 
 ## Build

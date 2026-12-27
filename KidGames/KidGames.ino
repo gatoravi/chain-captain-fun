@@ -39,7 +39,6 @@ static void irPower(bool on) {
 
 
 static const uint32_t IDLE_SLEEP_MS = 120000;  // 2 minutes with no buttons and no movement
-static const uint32_t OFF_AFTER_SLEEP_MIN = 10;   // asleep this long = power off completely
 static uint32_t lastActivity = 0;
 
 static bool comboHeld() { return BtnPrev.pressedFor(500) && BtnNext.pressedFor(500); }
@@ -56,28 +55,22 @@ static void quietPeripherals() {
 }
 
 // Deep sleep that any front button (G1/G4/G5, active low) wakes; waking restarts into the launcher.
-// Deep sleep still powers the M5PM1 and its rails, so on battery a timer wakes it after
-// OFF_AFTER_SLEEP_MIN and setup() then cuts power completely (powerDownNow).
 static void deepSleepButtons(bool offTimer) {
   quietPeripherals();
   const uint64_t mask = (1ULL << GPIO_NUM_1) | (1ULL << GPIO_NUM_4) | (1ULL << GPIO_NUM_5);
   for (gpio_num_t g : {GPIO_NUM_1, GPIO_NUM_4, GPIO_NUM_5}) { rtc_gpio_pullup_en(g); rtc_gpio_pulldown_dis(g); }
   esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
-  if (offTimer) esp_sleep_enable_timer_wakeup((uint64_t)OFF_AFTER_SLEEP_MIN * 60 * 1000000ULL);
+  (void)offTimer;                                  // no timed power-off any more (see powerDownNow)
   esp_deep_sleep_start();
 }
 
-// Cut power with the M5PM1 (SYS_CMD shutdown). On USB power the PM1 can't cut it, and M5Unified's
-// powerOff() then deep-sleeps with NO wake source: screen dark, power LED on, battery draining until a
-// hard power cycle. So ask the PM1 a few times ourselves, and if we're still running, fall back to a
-// deep sleep the front buttons can wake (with the off-timer only when not on USB).
+// "Power off" = deep sleep with everything else off; any front button wakes it.
+// We never send the M5PM1 software shutdown (SYS_CMD 0xA1, also what M5.Power.powerOff() does):
+// on USB it can't cut power and left the screen supply off (dark screen, solid green LED), and on
+// battery the Captain then wouldn't start again with the red button (only a long press, which enters
+// download mode). Deep sleep with the peripherals off always wakes reliably.
 static void powerDownNow() {
-  bool onUsb = M5.Power.getVBUSVoltage() > 4000;
-  quietPeripherals();
-  // Only on battery: on USB the PM1 can't cut power, and a shutdown request there left the Captain
-  // running with its screen supply off (dark screen, green LED solid) until a restart.
-  if (!onUsb) for (int i = 0; i < 3; i++) { M5.Power.M5pm1.powerOff(); delay(400); }
-  deepSleepButtons(!onUsb);
+  deepSleepButtons(false);
 }
 
 // Deep sleep with the screen off; any of the three front buttons (active low) wakes it.
@@ -1786,7 +1779,8 @@ static void runSleep() {
   canvas.setTextDatum(middle_center); canvas.setTextColor(TFT_WHITE);
   canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.drawString("Good night!", W / 2, 150);
   canvas.setFont(&fonts::FreeSans9pt7b);
-  canvas.drawString(onUsb ? "On USB: press a button to wake" : "Press the red button to turn on", W / 2, 185);
+  canvas.drawString("Press any front button to wake", W / 2, 185);
+  (void)onUsb;
   canvas.pushSprite(0, 0);
   const float n[] = {784, 659, 523, 392};
   for (float f : n) { beep(f, 140); delay(170); }
@@ -1932,10 +1926,6 @@ void setup() {
   auto cfg = M5.config();
   cfg.pmic_button = false;  // red button unused (see top of file)
   M5.begin(cfg);
-  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {  // slept OFF_AFTER_SLEEP_MIN untouched
-    M5.Display.setBrightness(0);
-    powerDownNow();                                               // red button turns it back on
-  }
   M5.Display.setBrightness(160);
   M5.Speaker.setVolume(70);  // 0-255; was 140, too loud
   W = M5.Display.width();
