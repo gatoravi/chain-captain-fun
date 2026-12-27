@@ -39,10 +39,44 @@ static void irPower(bool on) {
 
 
 static const uint32_t IDLE_SLEEP_MS = 120000;  // 2 minutes with no buttons and no movement
-static const uint32_t OFF_AFTER_SLEEP_MIN = 20;   // asleep this long = power off completely
+static const uint32_t OFF_AFTER_SLEEP_MIN = 10;   // asleep this long = power off completely
 static uint32_t lastActivity = 0;
 
 static bool comboHeld() { return BtnPrev.pressedFor(500) && BtnNext.pressedFor(500); }
+
+// Everything that draws power, off: IR LED supply, audio, screen, the 5 V booster and the power LED.
+static void quietPeripherals() {
+  irPower(false);
+  M5.Mic.end();
+  M5.Speaker.end();
+  M5.Display.setBrightness(0);
+  M5.Display.sleep();
+  M5.Power.setExtOutput(false);
+  M5.Power.setLed(0);
+}
+
+// Deep sleep that any front button (G1/G4/G5, active low) wakes; waking restarts into the launcher.
+// Deep sleep still powers the M5PM1 and its rails, so on battery a timer wakes it after
+// OFF_AFTER_SLEEP_MIN and setup() then cuts power completely (powerDownNow).
+static void deepSleepButtons(bool offTimer) {
+  quietPeripherals();
+  const uint64_t mask = (1ULL << GPIO_NUM_1) | (1ULL << GPIO_NUM_4) | (1ULL << GPIO_NUM_5);
+  for (gpio_num_t g : {GPIO_NUM_1, GPIO_NUM_4, GPIO_NUM_5}) { rtc_gpio_pullup_en(g); rtc_gpio_pulldown_dis(g); }
+  esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
+  if (offTimer) esp_sleep_enable_timer_wakeup((uint64_t)OFF_AFTER_SLEEP_MIN * 60 * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
+// Cut power with the M5PM1 (SYS_CMD shutdown). On USB power the PM1 can't cut it, and M5Unified's
+// powerOff() then deep-sleeps with NO wake source: screen dark, power LED on, battery draining until a
+// hard power cycle. So ask the PM1 a few times ourselves, and if we're still running, fall back to a
+// deep sleep the front buttons can wake (with the off-timer only when not on USB).
+static void powerDownNow() {
+  quietPeripherals();
+  for (int i = 0; i < 3; i++) { M5.Power.M5pm1.powerOff(); delay(400); }
+  bool onUsb = M5.Power.getVBUSVoltage() > 4000;
+  deepSleepButtons(!onUsb);
+}
 
 // Deep sleep with the screen off; any of the three front buttons (active low) wakes it.
 // Waking restarts the sketch, so it comes back to the launcher.
@@ -59,19 +93,7 @@ static void goSleep() {
   M5.Speaker.tone(660, 80); delay(100); M5.Speaker.tone(440, 160); delay(1200);
   // must be released first, or the held button would wake it straight away
   do { M5.update(); delay(10); } while (BtnPrev.isPressed() || BtnOk.isPressed() || BtnNext.isPressed());
-  irPower(false);
-  M5.Mic.end();
-  M5.Speaker.end();
-  M5.Display.setBrightness(0);
-  M5.Display.sleep();
-  const uint64_t mask = (1ULL << GPIO_NUM_1) | (1ULL << GPIO_NUM_4) | (1ULL << GPIO_NUM_5);
-  for (gpio_num_t g : {GPIO_NUM_1, GPIO_NUM_4, GPIO_NUM_5}) { rtc_gpio_pullup_en(g); rtc_gpio_pulldown_dis(g); }
-  esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
-  // Deep sleep still powers the M5PM1, LCD controller, codec and IMU, which drained the battery
-  // overnight. So a timer wakes it after OFF_AFTER_SLEEP_MIN and setup() powers it fully off;
-  // from there a single press of the red button turns it on.
-  esp_sleep_enable_timer_wakeup((uint64_t)OFF_AFTER_SLEEP_MIN * 60 * 1000000ULL);
-  esp_deep_sleep_start();
+  deepSleepButtons(true);
 }
 
 // Called every frame by the launcher and games: tracks activity, handles auto-sleep,
@@ -1439,10 +1461,10 @@ static void runTvRemote() {
 
 // ---------- Parrot (talk to it; it answers with a random phrase in a random language) ----------
 // Hands-free: an energy VAD waits for you to talk and stop, then a random language (French, Japanese, Italian,
-// Hindi, Chinese) and phrase is spoken. The screen shows the English meaning; in guess mode the language, flag,
-// native text and pronunciation stay hidden until OK. Clips and text cards come from build/phrases.bin
+// Hindi, Chinese) and phrase is spoken. The screen shows the language, its flag, the phrase in its own script,
+// a pronunciation guide and the English meaning. Clips and text cards come from build/phrases.bin
 // (tools/phrases/make_phrases.py), flashed into the ffat partition by ./build.sh data.
-// Buttons: OK = reveal / new phrase, hold OK = guess mode on/off, < = say it again, > = slowly, hold < + > = exit.
+// Buttons: OK = new phrase, hold OK = choose a language (or Random), < = say it again, > = slowly, hold < + > = exit.
 struct __attribute__((packed)) PrtEntry {
   uint8_t lang, nNormal; uint16_t r0;
   uint16_t natW, natH; uint32_t natOff;
@@ -1530,7 +1552,6 @@ static void drawParrot(int cx, int cy, int r, bool beakOpen, uint32_t bg) {
 static void runParrot() {
   Preferences prefs;
   prefs.begin("kidgames");
-  bool guess = prefs.getBool("parrot_guess", true);
   waitRelease();
 
   const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "ffat");
@@ -1556,6 +1577,7 @@ static void runParrot() {
   for (uint16_t i = 0; i < count; i++) if (idx[i].lang < 5) byLang[idx[i].lang].push_back(i);
 
   int cur = -1, lastClip = 0;
+  int langChoice = prefs.getInt("parrot_lang", -1);  // -1 = random, else 0..4
   float lastSpeed = 1.0f;
   bool revealed = false;
   const char *voiceTag = "";
@@ -1569,6 +1591,10 @@ static void runParrot() {
       canvas.setTextDatum(middle_center); canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.setTextColor(TFT_WHITE);
       const char *msg = mode == 1 ? "Listening..." : mode == 2 ? "Hmm..." : "Say something!";
       canvas.drawString(msg, W / 2, 182);
+      if (mode == 0) {
+        canvas.setFont(&fonts::Font0); canvas.setTextColor(TFT_LIGHTGREY);
+        canvas.drawString(langChoice < 0 ? "Random language  (hold OK to choose)" : PRT_LANG[langChoice], W / 2, 226);
+      }
       if (mode == 1) {
         canvas.drawRoundRect(40, 200, W - 80, 10, 4, TFT_WHITE);
         canvas.fillRoundRect(42, 202, (int)((W - 84) * constrain(level, 0.0f, 1.0f)), 6, 3, (uint32_t)0x7ED957);
@@ -1577,7 +1603,7 @@ static void runParrot() {
         canvas.fillSmoothCircle(W / 2 - 16 + i * 16, 205, ((millis() / 150) % 3 == (uint32_t)i) ? 5 : 3, TFT_WHITE);
     } else {
       const PrtEntry &e = idx[cur];
-      bool hide = guess && !revealed;
+      const bool hide = false;  // guess mode removed: always show the language
       uint32_t bg = hide ? PRT_GUESS_BG : PRT_BG[e.lang];
       canvas.fillScreen(bg);
       canvas.setTextDatum(middle_left); canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.setTextColor(TFT_WHITE);
@@ -1596,8 +1622,8 @@ static void runParrot() {
         drawCard(enPx, e.enW, e.enH, y, bg);
       }
       canvas.setFont(&fonts::Font0); canvas.setTextDatum(bottom_center); canvas.setTextColor(blend565(bg, 0xFFFFFF, 11));
-      canvas.drawString(hide ? "OK reveal   < again   > slow" : "< again   > slow   OK new one", W / 2, H - 12);
-      canvas.drawString(*voiceTag ? voiceTag : (guess ? "guess mode (hold OK to change)" : "hold OK: guess mode"), W / 2, H - 2);
+      canvas.drawString("< again   > slow   OK new one", W / 2, H - 12);
+      canvas.drawString(*voiceTag ? voiceTag : (langChoice < 0 ? "hold OK: choose language" : "hold OK: change language"), W / 2, H - 2);
     }
     if (millis() < toastUntil) {
       canvas.fillRoundRect(30, 100, W - 60, 36, 10, TFT_WHITE);
@@ -1634,18 +1660,53 @@ static void runParrot() {
   };
 
   auto newPhrase = [&]() {
-    int lang = esp_random() % 5;
+    int lang = (langChoice >= 0 && langChoice < 5) ? langChoice : (int)(esp_random() % 5);
     if (byLang[lang].empty()) return;
     int pick;
     do { pick = byLang[lang][esp_random() % byLang[lang].size()]; } while (pick == cur && byLang[lang].size() > 1);
     cur = pick; revealed = false;
     loadCards(cur);
     lastClip = (idx[cur].nNormal > 1 && (esp_random() & 1)) ? 1 : 0;
-    uint32_t r = esp_random() % 10;                   // funny playback: 60% normal, 20% chipmunk, 20% giant
-    lastSpeed = r < 6 ? 1.0f : r < 8 ? 1.35f : 0.78f;
-    voiceTag = lastSpeed > 1 ? "squeaky chipmunk voice!" : lastSpeed < 1 ? "deep giant voice!" : (lastClip ? "second voice" : "");
+    lastSpeed = 1.0f;
+    voiceTag = "";
     drawScreen(3, 0);
     play(lastClip, lastSpeed);
+  };
+
+  // Hold OK: choose a language (Random or one of the five); saved in NVS.
+  auto pickLanguage = [&]() {
+    int sel = langChoice + 1;                         // 0 = Random
+    beep(880, 40);
+    waitRelease();
+    while (true) {
+      M5.update();
+      if (holdBack()) { waitRelease(); return; }
+      if (BtnPrev.wasClicked()) { sel = (sel + 5) % 6; beep(660, 20); }
+      if (BtnNext.wasClicked()) { sel = (sel + 1) % 6; beep(660, 20); }
+      if (BtnOk.wasClicked()) { langChoice = sel - 1; prefs.putInt("parrot_lang", langChoice); beep(1047, 60); waitRelease(); return; }
+      canvas.fillScreen((uint32_t)0x10243A);
+      canvas.setTextDatum(top_center); canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.setTextColor(TFT_WHITE);
+      canvas.drawString("Choose a language", W / 2, 6);
+      for (int i = 0; i < 6; i++) {
+        int y = 38 + i * 31;
+        bool on = i == sel;
+        canvas.fillSmoothRoundRect(14, y, W - 28, 27, 8, on ? (uint32_t)0x7ED957 : (uint32_t)0x22384F);
+        if (i == 0) {
+          canvas.fillSmoothCircle(36, y + 13, 9, TFT_WHITE);
+          canvas.setTextDatum(middle_center); canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor((uint32_t)0x10243A);
+          canvas.drawString("?", 36, y + 14);
+        } else {
+          canvas.setClipRect(20, y + 4, 33, 20); drawFlag(i - 1, 20, y + 4); canvas.clearClipRect();
+        }
+        canvas.setTextDatum(middle_left); canvas.setFont(&fonts::FreeSansBold9pt7b);
+        canvas.setTextColor(on ? (uint32_t)0x10243A : TFT_WHITE);
+        canvas.drawString(i == 0 ? "Random" : PRT_LANG[i - 1], 62, y + 14);
+      }
+      canvas.setFont(&fonts::Font0); canvas.setTextDatum(bottom_center); canvas.setTextColor(TFT_LIGHTGREY);
+      canvas.drawString("< >  choose     OK  pick", W / 2, H - 2);
+      canvas.pushSprite(0, 0);
+      delay(15);
+    }
   };
 
   // --- listening loop ---
@@ -1692,16 +1753,11 @@ static void runParrot() {
       }
     }
     // buttons
-    if (BtnOk.pressedFor(900) && !okLongDone && !BtnPrev.isPressed() && !BtnNext.isPressed()) {
-      okLongDone = true; guess = !guess; prefs.putBool("parrot_guess", guess);
-      toast = guess ? "Guess mode ON" : "Guess mode OFF"; toastUntil = millis() + 1300; beep(880, 40);
-      revealed = !guess;
-    }
-    if (BtnOk.wasReleased()) {
-      if (okLongDone) okLongDone = false;
-      else if (cur >= 0 && guess && !revealed) { revealed = true; beep(1047, 40); }
-      else newPhrase();
-    }
+    if (BtnOk.pressedFor(800) && !BtnPrev.isPressed() && !BtnNext.isPressed()) {
+      pickLanguage();
+      M5.update();
+      toast = langChoice < 0 ? "Random languages" : PRT_LANG[langChoice]; toastUntil = millis() + 1200;
+    } else if (BtnOk.wasClicked()) newPhrase();
     if (cur >= 0 && BtnPrev.wasClicked() && !BtnNext.isPressed()) { voiceTag = ""; drawScreen(3, 0); play(lastClip, lastSpeed); }
     if (cur >= 0 && BtnNext.wasClicked() && !BtnPrev.isPressed()) { voiceTag = "slowly..."; drawScreen(3, 0); play(2, 1.0f); }
     if (millis() - lastDraw > 120) {
@@ -1715,6 +1771,26 @@ static void runParrot() {
   free(idx); free(pcm); free(raw); free(natPx); free(enPx);
   prefs.end();
   waitRelease();
+}
+
+// ---------- Sleep (power off now) ----------
+static void runSleep() {
+  waitRelease();
+  bool onUsb = M5.Power.getVBUSVoltage() > 4000;
+  canvas.fillScreen((uint32_t)0x0B1030);
+  for (int i = 0; i < 40; i++) canvas.drawPixel(esp_random() % W, esp_random() % 150, TFT_WHITE);  // stars
+  canvas.fillSmoothCircle(W / 2, 78, 36, (uint32_t)0xF6E7A1);                                      // moon
+  canvas.fillSmoothCircle(W / 2 + 16, 66, 32, (uint32_t)0x0B1030);
+  canvas.setTextDatum(middle_center); canvas.setTextColor(TFT_WHITE);
+  canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.drawString("Good night!", W / 2, 150);
+  canvas.setFont(&fonts::FreeSans9pt7b);
+  canvas.drawString(onUsb ? "On USB: press a button to wake" : "Press the red button to turn on", W / 2, 185);
+  canvas.pushSprite(0, 0);
+  const float n[] = {784, 659, 523, 392};
+  for (float f : n) { beep(f, 140); delay(170); }
+  delay(900);
+  waitRelease();
+  powerDownNow();
 }
 
 // ---------- Menu (styled after the factory launcher: carousel of big tiles) ----------
@@ -1788,6 +1864,15 @@ static void iconParrot(int x, int y) {
   canvas.drawString("Ciao!", x + 75, y + 18);
 }
 
+static void iconSleep(int x, int y) {
+  canvas.fillSmoothRoundRect(x + 6, y + 6, 88, 88, 18, (uint32_t)0x0B1030);
+  canvas.fillSmoothCircle(x + 50, y + 50, 26, (uint32_t)0xF6E7A1);
+  canvas.fillSmoothCircle(x + 62, y + 40, 24, (uint32_t)0x0B1030);
+  for (int i = 0; i < 3; i++) canvas.fillSmoothCircle(x + 20 + i * 9, y + 22 + (i % 2) * 6, 2, TFT_WHITE);
+  canvas.setFont(&fonts::Font2); canvas.setTextDatum(middle_center); canvas.setTextColor(TFT_WHITE);
+  canvas.drawString("z z", x + 70, y + 78);
+}
+
 struct Game { const char *name; uint32_t theme; void (*icon)(int, int); void (*run)(); };
 static const Game games[] = {
   {"Tilt Maze", 0x9DB4F0, iconMaze, runMaze},
@@ -1797,6 +1882,7 @@ static const Game games[] = {
   {"Echo", 0xD3B4EC, iconEcho, runEcho},
   {"Parrot", 0xC9F2B5, iconParrot, runParrot},
   {"TV Remote", 0xB8C4D6, iconTv, runTvRemote},
+  {"Sleep", 0x9AA6D6, iconSleep, runSleep},
 };
 static const int NGAMES = sizeof games / sizeof games[0];
 
@@ -1846,7 +1932,7 @@ void setup() {
   M5.begin(cfg);
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {  // slept OFF_AFTER_SLEEP_MIN untouched
     M5.Display.setBrightness(0);
-    M5.Power.powerOff();                                          // red button turns it back on
+    powerDownNow();                                               // red button turns it back on
   }
   M5.Display.setBrightness(160);
   M5.Speaker.setVolume(70);  // 0-255; was 140, too loud
