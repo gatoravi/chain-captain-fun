@@ -1,4 +1,4 @@
-// KidGames for M5Stack Chain Captain: launcher with Tilt Maze, Star Catcher, Road Racer, Sky Flyer, Echo and TV Remote.
+// KidGames for M5Stack Chain Captain: launcher with Tilt Maze, Star Catcher, Road Racer, Sky Flyer, Echo, Parrot and TV Remote.
 // Buttons (as printed on the case): OK (G1) = select, PREV (G4) / NEXT (G5) = choose / option.
 // Hold PREV+NEXT together: in a game = back to menu, on the launcher = sleep. 2 min idle on battery = sleep.
 // Any front button wakes it. The red button is NOT used by this code: on the Captain, holding it
@@ -8,6 +8,8 @@
 #include "sounds.h"
 #include <driver/rmt_tx.h>
 #include <driver/rmt_rx.h>
+#include <esp_partition.h>
+#include <vector>
 
 // M5Unified maps G1->BtnA, G4->BtnB, G5->BtnC on the Chain Captain.
 #define BtnOk   M5.BtnA
@@ -1435,6 +1437,286 @@ static void runTvRemote() {
   waitRelease();
 }
 
+// ---------- Parrot (talk to it; it answers with a random phrase in a random language) ----------
+// Hands-free: an energy VAD waits for you to talk and stop, then a random language (French, Japanese, Italian,
+// Hindi, Chinese) and phrase is spoken. The screen shows the English meaning; in guess mode the language, flag,
+// native text and pronunciation stay hidden until OK. Clips and text cards come from build/phrases.bin
+// (tools/phrases/make_phrases.py), flashed into the ffat partition by ./build.sh data.
+// Buttons: OK = reveal / new phrase, hold OK = guess mode on/off, < = say it again, > = slowly, hold < + > = exit.
+struct __attribute__((packed)) PrtEntry {
+  uint8_t lang, nNormal; uint16_t r0;
+  uint16_t natW, natH; uint32_t natOff;
+  uint16_t enW, enH; uint32_t enOff;
+  uint32_t clipOff[3], clipN[3], r1;
+};
+static_assert(sizeof(PrtEntry) == 48, "PrtEntry must match make_phrases.py");
+static const char *const PRT_LANG[5] = {"French", "Japanese", "Italian", "Hindi", "Chinese"};
+static const uint32_t PRT_BG[5] = {0x0B2A66, 0x3A3A44, 0x005A2E, 0x8A4A00, 0x8A0E0E};
+static const uint32_t PRT_GUESS_BG = 0x3C1E5A;
+
+static const int16_t ADPCM_STEP[89] = {7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50,
+  55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494,
+  544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+  3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+  18500, 20350, 22385, 24623, 27086, 29794, 32767};
+static const int8_t ADPCM_IDX[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
+
+static void adpcmDecode(const uint8_t *src, int16_t *dst, uint32_t n) {
+  int pred = (int16_t)(src[0] | (src[1] << 8)), idx = src[2];
+  const uint8_t *p = src + 4;
+  for (uint32_t i = 0; i < n; i++) {
+    uint8_t code = (i & 1) ? (p[i >> 1] >> 4) : (p[i >> 1] & 15);
+    int step = ADPCM_STEP[idx], delta = step >> 3;
+    if (code & 4) delta += step;
+    if (code & 2) delta += step >> 1;
+    if (code & 1) delta += step >> 2;
+    pred += (code & 8) ? -delta : delta;
+    pred = constrain(pred, -32768, 32767);
+    idx = constrain(idx + ADPCM_IDX[code & 7], 0, 88);
+    dst[i] = (int16_t)pred;
+  }
+}
+
+static uint16_t blend565(uint32_t bg, uint32_t fg, int a) {  // a = 0..15
+  int r = (((bg >> 16) & 255) * (15 - a) + ((fg >> 16) & 255) * a) / 15;
+  int g = (((bg >> 8) & 255) * (15 - a) + ((fg >> 8) & 255) * a) / 15;
+  int b = ((bg & 255) * (15 - a) + (fg & 255) * a) / 15;
+  return canvas.color565(r, g, b);
+}
+
+// 4-bit coverage card -> canvas, white text over bg, top-centred at y0
+static void drawCard(const uint8_t *px, int w, int h, int y0, uint32_t bg) {
+  uint16_t pal[16];
+  for (int a = 0; a < 16; a++) pal[a] = blend565(bg, 0xFFFFFF, a);
+  int x0 = (W - w) / 2, stride = (w + 1) / 2;
+  for (int y = 0; y < h && y0 + y < H; y++)
+    for (int x = 0; x < w; x++) {
+      uint8_t v = px[y * stride + (x >> 1)];
+      int a = (x & 1) ? (v & 15) : (v >> 4);
+      if (a) canvas.drawPixel(x0 + x, y0 + y, pal[a]);
+    }
+}
+
+static void drawFlag(int lang, int x, int y) {
+  const int w = 44, h = 28;
+  switch (lang) {
+    case 0: canvas.fillRect(x, y, w / 3, h, (uint32_t)0x0055A4); canvas.fillRect(x + w / 3, y, w / 3, h, TFT_WHITE);
+            canvas.fillRect(x + 2 * w / 3, y, w - 2 * w / 3, h, (uint32_t)0xEF4135); break;
+    case 1: canvas.fillRect(x, y, w, h, TFT_WHITE); canvas.fillSmoothCircle(x + w / 2, y + h / 2, 8, (uint32_t)0xBC002D); break;
+    case 2: canvas.fillRect(x, y, w / 3, h, (uint32_t)0x009246); canvas.fillRect(x + w / 3, y, w / 3, h, TFT_WHITE);
+            canvas.fillRect(x + 2 * w / 3, y, w - 2 * w / 3, h, (uint32_t)0xCE2B37); break;
+    case 3: canvas.fillRect(x, y, w, h / 3, (uint32_t)0xFF9933); canvas.fillRect(x, y + h / 3, w, h / 3, TFT_WHITE);
+            canvas.fillRect(x, y + 2 * h / 3, w, h - 2 * h / 3, (uint32_t)0x138808);
+            canvas.drawCircle(x + w / 2, y + h / 2, 4, (uint32_t)0x000080); break;
+    default: canvas.fillRect(x, y, w, h, (uint32_t)0xDE2910);
+             drawStar(x + 10, y + 10, 6, canvas.color565(255, 222, 0));
+             for (int i = 0; i < 4; i++) drawStar(x + 20 + (i & 1) * 3, y + 3 + i * 5, 2, canvas.color565(255, 222, 0));
+  }
+  canvas.drawRect(x - 1, y - 1, w + 2, h + 2, (uint32_t)0x202020);
+}
+
+static void drawParrot(int cx, int cy, int r, bool beakOpen, uint32_t bg) {
+  canvas.fillSmoothCircle(cx, cy, r, (uint32_t)0x2EB82E);                            // head
+  canvas.fillSmoothCircle(cx - r / 3, cy + r / 3, r / 2, (uint32_t)0x7ED957);         // cheek
+  canvas.fillSmoothCircle(cx + r / 6, cy - r / 4, r / 4, TFT_WHITE);                  // eye
+  canvas.fillSmoothCircle(cx + r / 6 + r / 14, cy - r / 4, r / 9, TFT_BLACK);
+  int bx = cx + r - r / 6, by = cy;                                                   // beak
+  canvas.fillTriangle(bx - r / 5, by - r / 4, bx + r / 2, by, bx - r / 5, by + r / 10, (uint32_t)0xFF9F1C);
+  int open = beakOpen ? r / 5 : 0;
+  canvas.fillTriangle(bx - r / 5, by + r / 10 + open, bx + r / 3, by + r / 8 + open, bx - r / 5, by + r / 3 + open, (uint32_t)0xE07A00);
+  (void)bg;
+}
+
+static void runParrot() {
+  Preferences prefs;
+  prefs.begin("kidgames");
+  bool guess = prefs.getBool("parrot_guess", true);
+  waitRelease();
+
+  const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "ffat");
+  uint8_t hdr[16] = {0};
+  uint16_t count = 0;
+  if (part && esp_partition_read(part, 0, hdr, 16) == ESP_OK && !memcmp(hdr, "PRT1", 4)) count = hdr[6] | (hdr[7] << 8);
+  PrtEntry *idx = count ? (PrtEntry *)ps_malloc(count * sizeof(PrtEntry)) : nullptr;
+  if (idx && esp_partition_read(part, 16, idx, count * sizeof(PrtEntry)) != ESP_OK) count = 0;
+  const uint32_t MAXN = 16000 * 12;                                                   // 12 s clips at most
+  int16_t *pcm = (int16_t *)ps_malloc(MAXN * 2);
+  uint8_t *raw = (uint8_t *)ps_malloc(MAXN / 2 + 8);
+  uint8_t *natPx = (uint8_t *)ps_malloc(232 * 260 / 2), *enPx = (uint8_t *)ps_malloc(232 * 120 / 2);
+  if (!count || !pcm || !raw || !natPx || !enPx) {
+    canvas.fillScreen(TFT_BLACK);
+    canvas.setTextDatum(middle_center); canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_WHITE);
+    canvas.drawString("No phrase data yet", W / 2, H / 2 - 12);
+    canvas.setFont(&fonts::Font0); canvas.drawString("Run ./build.sh data on the Mac", W / 2, H / 2 + 14);
+    canvas.pushSprite(0, 0);
+    while (!holdBack()) { M5.update(); delay(20); }
+    free(idx); free(pcm); free(raw); free(natPx); free(enPx); prefs.end(); waitRelease(); return;
+  }
+  std::vector<uint16_t> byLang[5];
+  for (uint16_t i = 0; i < count; i++) if (idx[i].lang < 5) byLang[idx[i].lang].push_back(i);
+
+  int cur = -1, lastClip = 0;
+  float lastSpeed = 1.0f;
+  bool revealed = false;
+  const char *voiceTag = "";
+  uint32_t toastUntil = 0;
+  const char *toast = "";
+
+  auto drawScreen = [&](int mode, float level) {      // mode 0 = waiting, 1 = listening, 2 = thinking, 3 = card
+    if (mode < 3 || cur < 0) {
+      canvas.fillScreen((uint32_t)0x10243A);
+      drawParrot(W / 2 - 10, 100, 52, mode == 1 && ((millis() / 120) % 2), 0x10243A);
+      canvas.setTextDatum(middle_center); canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.setTextColor(TFT_WHITE);
+      const char *msg = mode == 1 ? "Listening..." : mode == 2 ? "Hmm..." : "Say something!";
+      canvas.drawString(msg, W / 2, 182);
+      if (mode == 1) {
+        canvas.drawRoundRect(40, 200, W - 80, 10, 4, TFT_WHITE);
+        canvas.fillRoundRect(42, 202, (int)((W - 84) * constrain(level, 0.0f, 1.0f)), 6, 3, (uint32_t)0x7ED957);
+      }
+      if (mode == 2) for (int i = 0; i < 3; i++)
+        canvas.fillSmoothCircle(W / 2 - 16 + i * 16, 205, ((millis() / 150) % 3 == (uint32_t)i) ? 5 : 3, TFT_WHITE);
+    } else {
+      const PrtEntry &e = idx[cur];
+      bool hide = guess && !revealed;
+      uint32_t bg = hide ? PRT_GUESS_BG : PRT_BG[e.lang];
+      canvas.fillScreen(bg);
+      canvas.setTextDatum(middle_left); canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.setTextColor(TFT_WHITE);
+      if (hide) {
+        canvas.fillSmoothCircle(28, 20, 15, TFT_WHITE);
+        canvas.setTextDatum(middle_center); canvas.setTextColor((uint32_t)PRT_GUESS_BG); canvas.drawString("?", 28, 21);
+        canvas.setTextDatum(middle_left); canvas.setTextColor(TFT_WHITE); canvas.drawString("Which language?", 52, 20);
+        drawCard(enPx, e.enW, e.enH, 100 - e.enH / 2, bg);
+      } else {
+        drawFlag(e.lang, 8, 6);
+        canvas.drawString(PRT_LANG[e.lang], 62, 20);
+        int y = 42;
+        drawCard(natPx, e.natW, e.natH, y, bg);
+        y += e.natH + 8;
+        canvas.drawFastHLine(30, y - 4, W - 60, blend565(bg, 0xFFFFFF, 6));
+        drawCard(enPx, e.enW, e.enH, y, bg);
+      }
+      canvas.setFont(&fonts::Font0); canvas.setTextDatum(bottom_center); canvas.setTextColor(blend565(bg, 0xFFFFFF, 11));
+      canvas.drawString(hide ? "OK reveal   < again   > slow" : "< again   > slow   OK new one", W / 2, H - 12);
+      canvas.drawString(*voiceTag ? voiceTag : (guess ? "guess mode (hold OK to change)" : "hold OK: guess mode"), W / 2, H - 2);
+    }
+    if (millis() < toastUntil) {
+      canvas.fillRoundRect(30, 100, W - 60, 36, 10, TFT_WHITE);
+      canvas.setTextDatum(middle_center); canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_BLACK);
+      canvas.drawString(toast, W / 2, 118);
+    }
+    canvas.pushSprite(0, 0);
+  };
+
+  auto loadCards = [&](int i) {
+    const PrtEntry &e = idx[i];
+    esp_partition_read(part, e.natOff, natPx, ((e.natW + 1) / 2) * e.natH);
+    esp_partition_read(part, e.enOff, enPx, ((e.enW + 1) / 2) * e.enH);
+  };
+
+  // play clip c (0/1 normal voice, 2 slow) of the current phrase at a playback-speed factor
+  auto play = [&](int c, float speed) {
+    const PrtEntry &e = idx[cur];
+    uint32_t n = min(e.clipN[c], MAXN);
+    if (!n) return;
+    esp_partition_read(part, e.clipOff[c], raw, 4 + (n + 1) / 2);
+    adpcmDecode(raw, pcm, n);
+    M5.Mic.end();
+    M5.Speaker.begin();
+    M5.Speaker.playRaw(pcm, n, (uint32_t)(16000 * speed), false, 1, 0, true);
+    while (M5.Speaker.isPlaying()) {
+      M5.update(); lastActivity = millis();
+      if (comboHeld()) { M5.Speaker.stop(); break; }
+      delay(10);
+    }
+    M5.Speaker.end();
+    delay(250);                                     // let the room go quiet before listening again
+    M5.Mic.begin();
+  };
+
+  auto newPhrase = [&]() {
+    int lang = esp_random() % 5;
+    if (byLang[lang].empty()) return;
+    int pick;
+    do { pick = byLang[lang][esp_random() % byLang[lang].size()]; } while (pick == cur && byLang[lang].size() > 1);
+    cur = pick; revealed = false;
+    loadCards(cur);
+    lastClip = (idx[cur].nNormal > 1 && (esp_random() & 1)) ? 1 : 0;
+    uint32_t r = esp_random() % 10;                   // funny playback: 60% normal, 20% chipmunk, 20% giant
+    lastSpeed = r < 6 ? 1.0f : r < 8 ? 1.35f : 0.78f;
+    voiceTag = lastSpeed > 1 ? "squeaky chipmunk voice!" : lastSpeed < 1 ? "deep giant voice!" : (lastClip ? "second voice" : "");
+    drawScreen(3, 0);
+    play(lastClip, lastSpeed);
+  };
+
+  // --- listening loop ---
+  static int16_t vbuf[320];                           // 20 ms at 16 kHz
+  auto chunkRms = [&]() {
+    M5.Mic.record(vbuf, 320, 16000);
+    while (M5.Mic.isRecording()) delay(1);
+    int32_t mean = 0;
+    for (int i = 0; i < 320; i++) mean += vbuf[i];
+    mean /= 320;
+    float acc = 0;
+    for (int i = 0; i < 320; i++) { float d = vbuf[i] - mean; acc += d * d; }
+    return sqrtf(acc / 320);
+  };
+
+  M5.Speaker.end();
+  M5.Mic.begin();
+  drawScreen(0, 0);
+  float floorRms = 0;
+  for (int i = 0; i < 25; i++) floorRms += chunkRms() / 25;     // 0.5 s of room noise
+  int above = 0, quiet = 0, speechChunks = 0;
+  bool inSpeech = false, okLongDone = false;
+  uint32_t lastDraw = 0;
+  while (true) {
+    M5.update();
+    if (holdBack()) break;
+    float rms = chunkRms();
+    float thr = max(floorRms * 3.0f, 350.0f);
+    if (!inSpeech) {
+      above = rms > thr ? above + 1 : 0;
+      if (rms < thr) floorRms = floorRms * 0.98f + rms * 0.02f;
+      if (above >= 3) { inSpeech = true; speechChunks = above; quiet = 0; lastActivity = millis(); }
+    } else {
+      speechChunks++; lastActivity = millis();
+      quiet = rms < thr * 0.6f ? quiet + 1 : 0;
+      if (quiet >= 35 || speechChunks > 400) {          // 0.7 s of quiet (or 8 s of talking)
+        inSpeech = false; above = 0;
+        if (speechChunks - quiet >= 12) {               // at least ~0.25 s of actual talking
+          for (int i = 0; i < 12; i++) { drawScreen(2, 0); delay(40); }
+          newPhrase();
+        }
+        drawScreen(cur < 0 ? 0 : 3, 0);
+        continue;
+      }
+    }
+    // buttons
+    if (BtnOk.pressedFor(900) && !okLongDone && !BtnPrev.isPressed() && !BtnNext.isPressed()) {
+      okLongDone = true; guess = !guess; prefs.putBool("parrot_guess", guess);
+      toast = guess ? "Guess mode ON" : "Guess mode OFF"; toastUntil = millis() + 1300; beep(880, 40);
+      revealed = !guess;
+    }
+    if (BtnOk.wasReleased()) {
+      if (okLongDone) okLongDone = false;
+      else if (cur >= 0 && guess && !revealed) { revealed = true; beep(1047, 40); }
+      else newPhrase();
+    }
+    if (cur >= 0 && BtnPrev.wasClicked() && !BtnNext.isPressed()) { voiceTag = ""; drawScreen(3, 0); play(lastClip, lastSpeed); }
+    if (cur >= 0 && BtnNext.wasClicked() && !BtnPrev.isPressed()) { voiceTag = "slowly..."; drawScreen(3, 0); play(2, 1.0f); }
+    if (millis() - lastDraw > 120) {
+      lastDraw = millis();
+      if (inSpeech) drawScreen(1, rms / (thr * 4));
+      else drawScreen(cur < 0 ? 0 : 3, 0);
+    }
+  }
+  M5.Mic.end();
+  M5.Speaker.begin();
+  free(idx); free(pcm); free(raw); free(natPx); free(enPx);
+  prefs.end();
+  waitRelease();
+}
+
 // ---------- Menu (styled after the factory launcher: carousel of big tiles) ----------
 // Layout and colours copied from M5Chain-Captain-UserDemo main/apps/app_launcher/view/view.cpp
 static const uint32_t BG_COLOR = 0xCBDEEE, PANEL_COLOR = 0x6C7FA2, TILE_COLOR = 0xF4F4F5;
@@ -1498,6 +1780,14 @@ static void iconTv(int x, int y) {
   canvas.fillRect(x + 48, y + 28, 5, 16, TFT_WHITE);
 }
 
+static void iconParrot(int x, int y) {
+  drawParrot(x + 42, y + 56, 32, true, 0);
+  canvas.fillSmoothRoundRect(x + 52, y + 6, 46, 24, 8, TFT_WHITE);
+  canvas.fillTriangle(x + 60, y + 28, x + 70, y + 28, x + 60, y + 36, TFT_WHITE);
+  canvas.setFont(&fonts::Font2); canvas.setTextDatum(middle_center); canvas.setTextColor((uint32_t)0x3C1E5A);
+  canvas.drawString("Ciao!", x + 75, y + 18);
+}
+
 struct Game { const char *name; uint32_t theme; void (*icon)(int, int); void (*run)(); };
 static const Game games[] = {
   {"Tilt Maze", 0x9DB4F0, iconMaze, runMaze},
@@ -1505,6 +1795,7 @@ static const Game games[] = {
   {"Road Racer", 0xF5C38B, iconRace, runRace},
   {"Sky Flyer", 0x9ED8F5, iconPlane, runPlane},
   {"Echo", 0xD3B4EC, iconEcho, runEcho},
+  {"Parrot", 0xC9F2B5, iconParrot, runParrot},
   {"TV Remote", 0xB8C4D6, iconTv, runTvRemote},
 };
 static const int NGAMES = sizeof games / sizeof games[0];

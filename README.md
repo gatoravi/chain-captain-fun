@@ -14,6 +14,7 @@ The launcher is a carousel styled after the factory UI. ◀/▶ choose, OK start
 | Road Racer | Pseudo-3D road with analog tilt steering, traffic and stars; OK honks |
 | Sky Flyer | Free flight over a cartoon New York: take off from the airport in Queens, tilt to bank and turn (the view rolls), tilt forward to climb and back to dive, hold OK to boost. Weave between 3D skyscrapers (One WTC, Empire State, Chrysler, 432 Park, Midtown and downtown towers), climb through the clouds, fly through rings, dodge birds, and land back on the runway (follow the yellow arrow on the compass) |
 | Echo | Record 3 s and play it back in 5 voices: Normal, Chipmunk, Monster, Giant, Backwards |
+| Parrot | Talk to it and it answers with a random phrase in French, Japanese, Italian, Hindi or Chinese (sometimes in a squeaky chipmunk or deep giant voice). Guess mode shows only the English meaning until you press OK; then the flag, the phrase in its own script and a pronunciation guide. ◀ says it again, ▶ says it slowly, hold OK toggles guess mode |
 | TV Remote | Learns buttons from your TV's remote (hold a button 2 s, then press the real remote at it) and sends them: OK = Power, ◀/▶ = Volume |
 
 **Controls:** hold ◀+▶ to leave a game; on the launcher, ◀+▶ means sleep. After 2 minutes idle on battery it
@@ -63,3 +64,21 @@ board definition defaults to 4 MB with a 1.25 MB app partition, and the Captain 
 The Sky Flyer engine is a real propeller recording (credits in `sounds/CREDITS.md`). To add or change a
 recorded sound, put the file in `sounds/`, list it in `sounds/make_sounds.py`, and run
 `python3 sounds/make_sounds.py` to regenerate `KidGames/sounds.h`. Other sounds are synthesised in code.
+
+## Parrot phrases
+
+The Parrot app's 100 phrases (20 per language) are in `phrases/phrases.json`: native text, a pronunciation
+guide and the English meaning. On a Mac:
+
+```
+./build.sh phrases   # speak every phrase with the macOS voices (Thomas/Amélie, Kyoko, Alice, Lekha, Tingting),
+                     # render the text cards with CoreText (tools/phrases/render_cards.swift), pack build/phrases.bin
+./build.sh data      # flash build/phrases.bin (about 4 MB) into the ffat partition at 0x610000
+./build.sh upload    # the app itself
+```
+
+`build/phrases.bin` holds per phrase a normal clip, a second voice where one exists, and a slow clip
+(16 kHz IMA ADPCM), plus 4-bit text cards; the format is described at the top of
+`tools/phrases/make_phrases.py`. It is generated locally from Apple's voices and is not committed. The macOS
+novelty voices (Grandma, Rocko...) can't be saved to files on macOS 13, so the "funny voices" are made on the
+Captain by changing playback speed. Without the data flashed, the Parrot tile says "No phrase data yet".
