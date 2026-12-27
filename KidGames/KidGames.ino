@@ -72,9 +72,11 @@ static void deepSleepButtons(bool offTimer) {
 // hard power cycle. So ask the PM1 a few times ourselves, and if we're still running, fall back to a
 // deep sleep the front buttons can wake (with the off-timer only when not on USB).
 static void powerDownNow() {
-  quietPeripherals();
-  for (int i = 0; i < 3; i++) { M5.Power.M5pm1.powerOff(); delay(400); }
   bool onUsb = M5.Power.getVBUSVoltage() > 4000;
+  quietPeripherals();
+  // Only on battery: on USB the PM1 can't cut power, and a shutdown request there left the Captain
+  // running with its screen supply off (dark screen, green LED solid) until a restart.
+  if (!onUsb) for (int i = 0; i < 3; i++) { M5.Power.M5pm1.powerOff(); delay(400); }
   deepSleepButtons(!onUsb);
 }
 
