@@ -1923,6 +1923,14 @@ static void drawMenu(float cam, int sel, float panelY) {
 }
 
 void setup() {
+  // From a red-button power-on, the screen stays dark (green LED solid, chip running, battery draining):
+  // the display comes up before its power is ready. A plain chip restart with the power already up
+  // always works, so after a power-on, wait a moment and restart once. A restart reports ESP_RST_SW,
+  // so this happens only once per power-on.
+  if (esp_reset_reason() == ESP_RST_POWERON) {
+    delay(300);
+    esp_restart();
+  }
   auto cfg = M5.config();
   cfg.pmic_button = false;  // red button unused (see top of file)
   M5.begin(cfg);
