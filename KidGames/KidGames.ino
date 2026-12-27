@@ -10,6 +10,8 @@
 #include <driver/rmt_rx.h>
 #include <esp_partition.h>
 #include <vector>
+#include <DevLab_LibHelix.h>   // Helix AAC decoder (Parrot clips); we call its C API directly
+#include <miniz.h>             // the ESP32-S3 ROM's inflate (Parrot cards are zlib-compressed)
 
 // M5Unified maps G1->BtnA, G4->BtnB, G5->BtnC on the Chain Captain.
 #define BtnOk   M5.BtnA
@@ -833,7 +835,7 @@ static void runTvRemote() {
 
 // ---------- Parrot (talk to it; it answers with a random phrase in a random language) ----------
 // Hands-free: an energy VAD waits for you to talk and stop, then a random language (French, Japanese, Italian,
-// Hindi, Chinese) and phrase is spoken. The screen shows the language, its flag, the phrase in its own script,
+// Hindi, Chinese, Spanish, Russian) and phrase is spoken. The screen shows the language, its flag, the phrase in its own script,
 // a pronunciation guide and the English meaning. Clips and text cards come from build/phrases.bin
 // (tools/phrases/make_phrases.py), flashed into the ffat partition by ./build.sh data.
 // Buttons: OK = new phrase, hold OK = choose a language (or Random), < = say it again, > = slowly, hold < + > = exit.
@@ -841,11 +843,13 @@ struct __attribute__((packed)) PrtEntry {
   uint8_t lang, nNormal; uint16_t rate;                  // rate: v2 sample rate (v1: 0 = 16 kHz)
   uint16_t natW, natH; uint32_t natOff;
   uint16_t enW, enH; uint32_t enOff;
-  uint32_t clipOff[3], clipN[3], codec;                  // codec: bit i = clip i is mu-law (else IMA ADPCM)
+  uint32_t clipOff[3], clipN[3], codec;                  // v3: 2 bits per clip (0 ADPCM, 1 mu-law, 2 AAC); v2: 1 bit (mu-law)
 };
 static_assert(sizeof(PrtEntry) == 48, "PrtEntry must match make_phrases.py");
-static const char *const PRT_LANG[5] = {"French", "Japanese", "Italian", "Hindi", "Chinese"};
-static const uint32_t PRT_BG[5] = {0x0B2A66, 0x3A3A44, 0x005A2E, 0x8A4A00, 0x8A0E0E};
+static const int PRT_NLANG = 7;                          // must match DEVICE_LANGS in make_phrases.py
+static const char *const PRT_LANG[PRT_NLANG] = {"French", "Japanese", "Italian", "Hindi", "Chinese", "Spanish", "Russian"};
+static const uint32_t PRT_BG[PRT_NLANG] = {0x0B2A66, 0x3A3A44, 0x005A2E, 0x8A4A00, 0x8A0E0E, 0x9A1B12, 0x1C3A78};
+static const uint8_t PRT_VOLUME = 204;                   // Parrot plays at 80% (other games use 70)
 static const uint32_t PRT_GUESS_BG = 0x3C1E5A;
 
 static const int16_t ADPCM_STEP[89] = {7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50,
@@ -909,9 +913,15 @@ static void drawFlag(int lang, int x, int y) {
     case 3: canvas.fillRect(x, y, w, h / 3, (uint32_t)0xFF9933); canvas.fillRect(x, y + h / 3, w, h / 3, TFT_WHITE);
             canvas.fillRect(x, y + 2 * h / 3, w, h - 2 * h / 3, (uint32_t)0x138808);
             canvas.drawCircle(x + w / 2, y + h / 2, 4, (uint32_t)0x000080); break;
-    default: canvas.fillRect(x, y, w, h, (uint32_t)0xDE2910);
-             drawStar(x + 10, y + 10, 6, canvas.color565(255, 222, 0));
-             for (int i = 0; i < 4; i++) drawStar(x + 20 + (i & 1) * 3, y + 3 + i * 5, 2, canvas.color565(255, 222, 0));
+    case 4: canvas.fillRect(x, y, w, h, (uint32_t)0xDE2910);
+            drawStar(x + 10, y + 10, 6, canvas.color565(255, 222, 0));
+            for (int i = 0; i < 4; i++) drawStar(x + 20 + (i & 1) * 3, y + 3 + i * 5, 2, canvas.color565(255, 222, 0));
+            break;
+    case 5: canvas.fillRect(x, y, w, h, (uint32_t)0xAA151B);                         // Spain: red, yellow, red
+            canvas.fillRect(x, y + h / 4, w, h / 2, (uint32_t)0xF1BF00); break;
+    default: canvas.fillRect(x, y, w, h / 3, TFT_WHITE);                             // Russia: white, blue, red
+             canvas.fillRect(x, y + h / 3, w, h / 3, (uint32_t)0x0039A6);
+             canvas.fillRect(x, y + 2 * h / 3, w, h - 2 * h / 3, (uint32_t)0xD52B1E);
   }
   canvas.drawRect(x - 1, y - 1, w + 2, h + 2, (uint32_t)0x202020);
 }
@@ -935,8 +945,11 @@ static void runParrot() {
 
   const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "ffat");
   uint8_t hdr[16] = {0};
-  uint16_t count = 0;
-  if (part && esp_partition_read(part, 0, hdr, 16) == ESP_OK && !memcmp(hdr, "PRT1", 4)) count = hdr[6] | (hdr[7] << 8);
+  uint16_t count = 0, version = 0;
+  if (part && esp_partition_read(part, 0, hdr, 16) == ESP_OK && !memcmp(hdr, "PRT1", 4)) {
+    version = hdr[4] | (hdr[5] << 8);
+    count = hdr[6] | (hdr[7] << 8);
+  }
   PrtEntry *idx = count ? (PrtEntry *)ps_malloc(count * sizeof(PrtEntry)) : nullptr;
   if (idx && esp_partition_read(part, 16, idx, count * sizeof(PrtEntry)) != ESP_OK) count = 0;
   const uint32_t MAXN = 22050 * 12;                                                   // 12 s clips at most
@@ -952,11 +965,12 @@ static void runParrot() {
     while (!holdBack()) { M5.update(); delay(20); }
     free(idx); free(pcm); free(raw); free(natPx); free(enPx); prefs.end(); waitRelease(); return;
   }
-  std::vector<uint16_t> byLang[5];
-  for (uint16_t i = 0; i < count; i++) if (idx[i].lang < 5) byLang[idx[i].lang].push_back(i);
+  std::vector<uint16_t> byLang[PRT_NLANG];
+  for (uint16_t i = 0; i < count; i++) if (idx[i].lang < PRT_NLANG) byLang[idx[i].lang].push_back(i);
 
   int cur = -1, lastClip = 0;
-  int langChoice = prefs.getInt("parrot_lang", -1);  // -1 = random, else 0..4
+  int langChoice = prefs.getInt("parrot_lang", -1);  // -1 = random, else 0..PRT_NLANG-1
+  if (langChoice >= PRT_NLANG) langChoice = -1;
   float lastSpeed = 1.0f;
   bool revealed = false;
   const char *voiceTag = "";
@@ -1011,10 +1025,27 @@ static void runParrot() {
     canvas.pushSprite(0, 0);
   };
 
+  // v3 cards are zlib-compressed (u32 length, then the stream); unpack with the ROM inflate into px
+  auto readCard = [&](uint32_t off, uint8_t *px, uint32_t size, uint32_t cap) {
+    if (size > cap) size = cap;
+    if (version < 3) { esp_partition_read(part, off, px, size); return; }
+    uint32_t len = 0;
+    esp_partition_read(part, off, &len, 4);
+    if (len > MAXN) { memset(px, 0, size); return; }
+    esp_partition_read(part, off + 4, raw, len);         // raw (the clip buffer) is free while cards load
+    tinfl_decompressor *d = (tinfl_decompressor *)malloc(sizeof(tinfl_decompressor));
+    if (!d) { memset(px, 0, size); return; }
+    tinfl_init(d);
+    size_t inSz = len, outSz = size;
+    tinfl_status st = tinfl_decompress(d, raw, &inSz, px, px, &outSz,
+                                       TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    if (st != TINFL_STATUS_DONE) memset(px, 0, size);
+    free(d);
+  };
   auto loadCards = [&](int i) {
     const PrtEntry &e = idx[i];
-    esp_partition_read(part, e.natOff, natPx, ((e.natW + 1) / 2) * e.natH);
-    esp_partition_read(part, e.enOff, enPx, ((e.enW + 1) / 2) * e.enH);
+    readCard(e.natOff, natPx, ((e.natW + 1) / 2) * e.natH, 232 * 260 / 2);
+    readCard(e.enOff, enPx, ((e.enW + 1) / 2) * e.enH, 232 * 120 / 2);
   };
 
   // play clip c (0/1 normal voice, 2 slow) of the current phrase at a playback-speed factor
@@ -1023,7 +1054,30 @@ static void runParrot() {
     uint32_t n = min(e.clipN[c], MAXN);
     if (!n) return;
     uint32_t rate = e.rate ? e.rate : 16000;
-    if (e.codec & (1u << c)) {                          // mu-law
+    int codec = version >= 3 ? (e.codec >> (2 * c)) & 3 : ((e.codec >> c) & 1);
+    if (codec == 2) {                                   // AAC: u32 length, then ADTS frames
+      uint32_t len = 0;
+      esp_partition_read(part, e.clipOff[c], &len, 4);
+      len = min<uint32_t>(len, MAXN);
+      esp_partition_read(part, e.clipOff[c] + 4, raw, len);
+      n = 0;
+      HAACDecoder dec = AACInitDecoder();
+      static short frame[AAC_MAX_NSAMPS * AAC_MAX_NCHANS * 2];   // *2: room for SBR
+      unsigned char *in = raw;
+      int left = (int)len;
+      while (dec && left > 0 && n < MAXN) {
+        int sync = AACFindSyncWord(in, left);
+        if (sync < 0) break;
+        in += sync; left -= sync;
+        if (AACDecode(dec, &in, &left, frame) != 0) break;
+        AACFrameInfo fi; AACGetLastFrameInfo(dec, &fi);
+        uint32_t k = min<uint32_t>(fi.outputSamps / max(1, fi.nChans), MAXN - n);
+        for (uint32_t i = 0; i < k; i++) pcm[n + i] = frame[i * max(1, fi.nChans)];
+        n += k;
+      }
+      if (dec) AACFreeDecoder(dec);
+      if (!n) return;
+    } else if (codec == 1) {                            // mu-law
       esp_partition_read(part, e.clipOff[c], raw, n);
       for (uint32_t i = 0; i < n; i++) pcm[i] = ulawToLinear(raw[i]);
     } else {                                            // IMA ADPCM
@@ -1032,6 +1086,7 @@ static void runParrot() {
     }
     M5.Mic.end();
     M5.Speaker.begin();
+    M5.Speaker.setVolume(PRT_VOLUME);
     M5.Speaker.playRaw(pcm, n, (uint32_t)(rate * speed), false, 1, 0, true);
     while (M5.Speaker.isPlaying()) {
       M5.update(); lastActivity = millis();
@@ -1044,7 +1099,7 @@ static void runParrot() {
   };
 
   auto newPhrase = [&]() {
-    int lang = (langChoice >= 0 && langChoice < 5) ? langChoice : (int)(esp_random() % 5);
+    int lang = (langChoice >= 0 && langChoice < PRT_NLANG) ? langChoice : (int)(esp_random() % PRT_NLANG);
     if (byLang[lang].empty()) return;
     int pick;
     do { pick = byLang[lang][esp_random() % byLang[lang].size()]; } while (pick == cur && byLang[lang].size() > 1);
@@ -1057,37 +1112,36 @@ static void runParrot() {
     play(lastClip, lastSpeed);
   };
 
-  // Hold OK: choose a language (Random or one of the five); saved in NVS.
+  // Hold OK: choose a language (Random or one of the seven), as a 2 x 4 grid; saved in NVS.
   auto pickLanguage = [&]() {
-    int sel = langChoice + 1;                         // 0 = Random
+    const int N = PRT_NLANG + 1;                      // 0 = Random
+    int sel = langChoice + 1;
     beep(880, 40);
     waitRelease();
     while (true) {
       M5.update();
       if (holdBack()) { waitRelease(); return; }
-      if (BtnPrev.wasClicked()) { sel = (sel + 5) % 6; beep(660, 20); }
-      if (BtnNext.wasClicked()) { sel = (sel + 1) % 6; beep(660, 20); }
+      if (BtnPrev.wasClicked()) { sel = (sel + N - 1) % N; beep(660, 20); }
+      if (BtnNext.wasClicked()) { sel = (sel + 1) % N; beep(660, 20); }
       if (BtnOk.wasClicked()) { langChoice = sel - 1; prefs.putInt("parrot_lang", langChoice); beep(1047, 60); waitRelease(); return; }
       canvas.fillScreen((uint32_t)0x10243A);
-      canvas.setTextDatum(top_center); canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.setTextColor(TFT_WHITE);
+      canvas.setTextDatum(top_center); canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_WHITE);
       canvas.drawString("Choose a language", W / 2, 6);
-      for (int i = 0; i < 6; i++) {
-        int y = 38 + i * 31;
+      for (int i = 0; i < N; i++) {
+        int col = i % 2, row = i / 2, x = 6 + col * 116, y = 30 + row * 51;
         bool on = i == sel;
-        canvas.fillSmoothRoundRect(14, y, W - 28, 27, 8, on ? (uint32_t)0x7ED957 : (uint32_t)0x22384F);
+        canvas.fillSmoothRoundRect(x, y, 112, 47, 8, on ? (uint32_t)0x7ED957 : (uint32_t)0x22384F);
         if (i == 0) {
-          canvas.fillSmoothCircle(36, y + 13, 9, TFT_WHITE);
+          canvas.fillSmoothCircle(x + 26, y + 15, 10, TFT_WHITE);
           canvas.setTextDatum(middle_center); canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor((uint32_t)0x10243A);
-          canvas.drawString("?", 36, y + 14);
+          canvas.drawString("?", x + 26, y + 16);
         } else {
-          canvas.setClipRect(20, y + 4, 33, 20); drawFlag(i - 1, 20, y + 4); canvas.clearClipRect();
+          canvas.setClipRect(x + 6, y + 5, 40, 22); drawFlag(i - 1, x + 6, y + 5); canvas.clearClipRect();
         }
-        canvas.setTextDatum(middle_left); canvas.setFont(&fonts::FreeSansBold9pt7b);
+        canvas.setTextDatum(bottom_left); canvas.setFont(&fonts::FreeSansBold9pt7b);
         canvas.setTextColor(on ? (uint32_t)0x10243A : TFT_WHITE);
-        canvas.drawString(i == 0 ? "Random" : PRT_LANG[i - 1], 62, y + 14);
+        canvas.drawString(i == 0 ? "Random" : PRT_LANG[i - 1], x + 6, y + 45);
       }
-      canvas.setFont(&fonts::Font0); canvas.setTextDatum(bottom_center); canvas.setTextColor(TFT_LIGHTGREY);
-      canvas.drawString("< >  choose     OK  pick", W / 2, H - 2);
       canvas.pushSprite(0, 0);
       delay(15);
     }
@@ -1153,6 +1207,7 @@ static void runParrot() {
   }
   M5.Mic.end();
   M5.Speaker.begin();
+  M5.Speaker.setVolume(70);                           // back to the other games' level
   free(idx); free(pcm); free(raw); free(natPx); free(enPx);
   prefs.end();
   waitRelease();

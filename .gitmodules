@@ -1,3 +1,6 @@
 [submodule "lib/sky-flyer"]
 	path = lib/sky-flyer
 	url = https://github.com/gatoravi/sky-flyer.git
+[submodule "lib/phrasebook"]
+	path = lib/phrasebook
+	url = https://github.com/gatoravi/phrasebook.git

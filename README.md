@@ -14,7 +14,7 @@ The launcher is a carousel styled after the factory UI. ◀/▶ choose, OK start
 | Road Racer | Pseudo-3D road with analog tilt steering, traffic and stars; OK honks |
 | Sky Flyer | Free flight over a cartoon New York or the real San Francisco Bay Area (pick a map with ◀ ▶). Tilt to bank and turn, tilt forward to climb and back to dive, hold OK to boost. Fly past the Golden Gate and Bay bridges, the SF skyline and Sutro Tower, or the Manhattan skyscrapers; fly through rings, dodge birds, and land on a runway (follow the yellow compass arrow). Speed and altitude dials, ▶ = mini-map. Its own repo: [gatoravi/sky-flyer](https://github.com/gatoravi/sky-flyer), included here as a git submodule |
 | Echo | Record 3 s and play it back in 5 voices: Normal, Chipmunk, Monster, Giant, Backwards |
-| Parrot | Talk to it and it answers with a random phrase in French, Japanese, Italian, Hindi or Chinese, showing the language and flag, the phrase in its own script, a pronunciation guide and the English meaning. Hold OK to choose one language (or Random); ◀ says it again, ▶ says it slowly |
+| Parrot | Talk to it and it answers with a random sentence in French, Spanish, Italian, Russian, Japanese, Chinese or Hindi (350 in all), showing the language and flag, the sentence in its own script, a pronunciation guide and the English meaning, at 80% volume. Hold OK to choose one language (or Random); ◀ says it again, ▶ says it slowly |
 | TV Remote | Learns buttons from your TV's remote (hold a button 2 s, then press the real remote at it) and sends them: OK = Power, ◀/▶ = Volume |
 | Sleep | Sleep now: screen, sound, IR and ports off; any front button wakes it |
 
@@ -32,7 +32,7 @@ Use these exact versions; newer ones may not compile the same.
 |---|---|
 | arduino-cli | 1.6.1, in `~/.local/bin` (official release tarball) |
 | Board package | `m5stack:esp32@3.3.10` |
-| Libraries | `M5Unified@0.3.1`, `M5GFX@0.3.1` |
+| Libraries | `M5Unified@0.3.1`, `M5GFX@0.3.1`, `DevLab_LibHelix@0.9.4` (AAC decoder for Parrot) |
 
 Sky Flyer is a git submodule, so clone with `git clone --recursive`, or run
 `git submodule update --init` in an existing clone (`build.sh` does this for you if it's missing).
@@ -44,7 +44,7 @@ arduino-cli config init
 arduino-cli config add board_manager.additional_urls https://static-cdn.m5stack.com/resource/arduino/package_m5stack_index.json
 arduino-cli core update-index
 arduino-cli core install m5stack:esp32@3.3.10
-arduino-cli lib install M5Unified@0.3.1 M5GFX@0.3.1
+arduino-cli lib install M5Unified@0.3.1 M5GFX@0.3.1 DevLab_LibHelix@0.9.4
 ```
 
 Serial port access:
@@ -70,17 +70,23 @@ All sounds are synthesised in code (the Sky Flyer engine too, in the sky-flyer r
 
 ## Parrot phrases
 
-The Parrot app's 100 phrases (20 per language) are in `phrases/phrases.json`: native text, a pronunciation
-guide and the English meaning. On a Mac:
+The sentences come from the [phrasebook](https://github.com/gatoravi/phrasebook) repo (git submodule in
+`lib/phrasebook`): 50 everyday sentences, each in 7 languages with a pronunciation guide and the English
+meaning. To add or fix sentences, edit the phrasebook, push it, then `git pull` inside `lib/phrasebook`.
+On a Mac:
 
 ```
-./build.sh phrases   # speak every phrase with the macOS voices (Thomas/Amélie, Kyoko, Alice, Lekha, Tingting),
-                     # render the text cards with CoreText (tools/phrases/render_cards.swift), pack build/phrases.bin
-./build.sh data      # flash build/phrases.bin (about 4 MB) into the ffat partition at 0x610000
+./build.sh phrases   # speak every sentence with the macOS voices (Thomas, Paulina, Alice, Milena, Kyoko,
+                     # Tingting, Lekha; Premium/Enhanced versions are used if downloaded), render the text
+                     # cards with CoreText (tools/phrases/render_cards.swift), pack build/phrases.bin
+./build.sh data      # flash build/phrases.bin into the ffat partition at 0x610000
 ./build.sh upload    # the app itself
 ```
 
-`build/phrases.bin` holds per phrase a normal clip, a second voice where one exists, and a slow clip
-(16 kHz IMA ADPCM), plus 4-bit text cards; the format is described at the top of
-`tools/phrases/make_phrases.py`. It is generated locally from Apple's voices and is not committed. The macOS
-novelty voices (Grandma, Rocko...) can't be saved to files on macOS 13. Without the data flashed, the Parrot tile says "No phrase data yet".
+`build/phrases.bin` holds per sentence and language a normal clip and a slow clip as AAC (the bitrate is the
+highest that fits the 10 MB partition; the Captain decodes it with the Helix AAC decoder from the
+`DevLab_LibHelix` library, GPLv3/RPSL), plus 4-bit text cards shrunk to fit the screen. The format is
+described at the top of `tools/phrases/make_phrases.py`. It is generated locally from Apple's voices and is not
+committed. For nicer voices, download the Enhanced or Premium versions in System Settings > Accessibility >
+Spoken Content > System voice > Manage Voices, then run `./build.sh phrases` and `./build.sh data` again.
+Without the data flashed, the Parrot tile says "No phrase data yet".
