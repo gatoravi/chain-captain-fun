@@ -1184,7 +1184,23 @@ static size_t applyFx(const int16_t *rec, size_t n, float *f, int16_t *out, int 
   return len;
 }
 
-static void echoScreen(int v, const char *msg, float level = -1) {
+// Live voice meter (Echo and Parrot): segments go green -> yellow -> red on a log (dB) scale, so quiet
+// talking still moves it. thr > 0 draws a white tick: how loud you have to be for Parrot to start listening.
+static float micLevel(float rms) { return constrain((20 * log10f(max(rms, 1.0f)) - 30) / 48, 0.0f, 1.0f); }  // ~30..78 dB
+static void drawVoiceMeter(int x, int y, int w, int h, float rms, float thr) {
+  const int n = max(8, w / 10), gap = 2, sw = max(1, (w - gap * (n - 1)) / n);
+  int lit = (int)(micLevel(rms) * n + 0.5f);
+  for (int i = 0; i < n; i++) {
+    uint32_t c = i >= lit ? 0x3A3A3A : i < n * 0.6f ? 0x7ED957 : i < n * 0.85f ? 0xFFD23F : 0xFF5A5A;
+    canvas.fillRect(x + i * (sw + gap), y, sw, h, c);
+  }
+  if (thr > 0) {
+    int tx = x + (int)(micLevel(thr) * (n * (sw + gap) - gap));
+    canvas.fillRect(tx - 1, y - 3, 3, h + 6, TFT_WHITE);
+  }
+}
+
+static void echoScreen(int v, const char *msg, float level = -1, float rms = -1) {
   canvas.fillScreen(voices[v].color);
   canvas.setTextColor(TFT_WHITE);
   canvas.setTextDatum(top_center);
@@ -1201,6 +1217,7 @@ static void echoScreen(int v, const char *msg, float level = -1) {
     canvas.drawRoundRect(20, 170, W - 40, 22, 8, TFT_WHITE);
     canvas.fillRoundRect(22, 172, (int)((W - 44) * level), 18, 6, TFT_RED);
   }
+  if (rms >= 0) drawVoiceMeter(20, 202, W - 40, 12, rms, 0);  // how loud the mic hears you
   canvas.setFont(&fonts::Font0);
   canvas.setTextDatum(bottom_center);
   canvas.drawString("OK: record   hold < + >: exit", W / 2, H - 4);
@@ -1259,8 +1276,16 @@ static void runEcho() {
       M5.Speaker.end();
       M5.Mic.begin();
       const size_t CHUNK = 800;  // 50 ms per chunk, so the bar moves smoothly
+      float meter = 0;
       for (recorded = 0; recorded < REC_LEN; recorded += CHUNK) {
-        echoScreen(v, "Listening...", (float)recorded / REC_LEN);
+        if (recorded) {                                   // loudness of the chunk just recorded
+          const int16_t *c = rec + recorded - CHUNK;
+          int32_t mean = 0; for (size_t i = 0; i < CHUNK; i++) mean += c[i];
+          mean /= (int32_t)CHUNK;
+          float acc = 0; for (size_t i = 0; i < CHUNK; i++) { float d = c[i] - mean; acc += d * d; }
+          meter = max(sqrtf(acc / CHUNK), meter * 0.7f);
+        }
+        echoScreen(v, "Listening...", (float)recorded / REC_LEN, meter);
         M5.Mic.record(rec + recorded, CHUNK, REC_RATE);
         while (M5.Mic.isRecording()) delay(1);
       }
@@ -1586,6 +1611,7 @@ static void runParrot() {
   uint32_t toastUntil = 0;
   const char *toast = "";
 
+  float meterRms = 0, meterThr = 0;                   // live voice meter (peak hold, falls back slowly)
   auto drawScreen = [&](int mode, float level) {      // mode 0 = waiting, 1 = listening, 2 = thinking, 3 = card
     if (mode < 3 || cur < 0) {
       canvas.fillScreen((uint32_t)0x10243A);
@@ -1597,10 +1623,7 @@ static void runParrot() {
         canvas.setFont(&fonts::Font0); canvas.setTextColor(TFT_LIGHTGREY);
         canvas.drawString(langChoice < 0 ? "Random language  (hold OK to choose)" : PRT_LANG[langChoice], W / 2, 226);
       }
-      if (mode == 1) {
-        canvas.drawRoundRect(40, 200, W - 80, 10, 4, TFT_WHITE);
-        canvas.fillRoundRect(42, 202, (int)((W - 84) * constrain(level, 0.0f, 1.0f)), 6, 3, (uint32_t)0x7ED957);
-      }
+      if (mode <= 1) drawVoiceMeter(40, 200, W - 80, 10, meterRms, meterThr);
       if (mode == 2) for (int i = 0; i < 3; i++)
         canvas.fillSmoothCircle(W / 2 - 16 + i * 16, 205, ((millis() / 150) % 3 == (uint32_t)i) ? 5 : 3, TFT_WHITE);
     } else {
@@ -1625,6 +1648,7 @@ static void runParrot() {
       }
       canvas.setFont(&fonts::Font0); canvas.setTextDatum(bottom_center); canvas.setTextColor(blend565(bg, 0xFFFFFF, 11));
       canvas.drawString("< again   > slow   OK new one", W / 2, H - 12);
+      drawVoiceMeter(W - 66, 16, 58, 7, meterRms, meterThr);
       canvas.drawString(*voiceTag ? voiceTag : (langChoice < 0 ? "hold OK: choose language" : "hold OK: change language"), W / 2, H - 2);
     }
     if (millis() < toastUntil) {
@@ -1743,6 +1767,7 @@ static void runParrot() {
     if (holdBack()) break;
     float rms = chunkRms();
     float thr = max(floorRms * 3.0f, 350.0f);
+    meterRms = max(rms, meterRms * 0.8f); meterThr = thr;
     if (!inSpeech) {
       above = rms > thr ? above + 1 : 0;
       if (rms < thr) floorRms = floorRms * 0.98f + rms * 0.02f;
@@ -1768,7 +1793,7 @@ static void runParrot() {
     } else if (BtnOk.wasClicked()) newPhrase();
     if (cur >= 0 && BtnPrev.wasClicked() && !BtnNext.isPressed()) { voiceTag = ""; drawScreen(3, 0); play(lastClip, lastSpeed); }
     if (cur >= 0 && BtnNext.wasClicked() && !BtnPrev.isPressed()) { voiceTag = "slowly..."; drawScreen(3, 0); play(2, 1.0f); }
-    if (millis() - lastDraw > 120) {
+    if (millis() - lastDraw > 70) {
       lastDraw = millis();
       if (inSpeech) drawScreen(1, rms / (thr * 4));
       else drawScreen(cur < 0 ? 0 : 3, 0);
