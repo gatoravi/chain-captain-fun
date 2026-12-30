@@ -15,6 +15,7 @@ The launcher is a carousel styled after the factory UI. ◀/▶ choose, OK start
 | Sky Flyer | Free flight over a cartoon New York or the real San Francisco Bay Area (pick a map with ◀ ▶). Tilt to bank and turn, tilt forward to climb and back to dive, hold OK to boost. Fly past the Golden Gate and Bay bridges, the SF skyline and Sutro Tower, or the Manhattan skyscrapers; fly through rings, dodge birds, and land on a runway (follow the yellow compass arrow). Speed and altitude dials, ▶ = mini-map. Its own repo: [gatoravi/sky-flyer](https://github.com/gatoravi/sky-flyer), included here as a git submodule |
 | Echo | Record 3 s and play it back in 5 voices: Normal, Chipmunk, Monster, Giant, Backwards |
 | Parrot | Talk to it and it answers with a random sentence in English, French, Spanish, Italian, Russian, Japanese, Chinese or Hindi (400 in all), showing the language and flag, the sentence in its own script, a pronunciation guide and the English meaning, at 80% volume. Hold OK to choose one language (or Random); ◀ says it again, ▶ says it slowly |
+| Speaker | A Wi-Fi speaker: open the tile, and a Mac, a Linux box or an Android TV box plays its sound through the Captain (RTP L16 48 kHz mono, captain.local:46000). Senders and setup: [speaker/README.md](speaker/README.md). ◀ ▶ volume |
 | TV Remote | Learns buttons from your TV's remote (hold a button 2 s, then press the real remote at it) and sends them: OK = Power, ◀/▶ = Volume |
 | Sleep | Sleep now: screen, sound, IR and ports off; any front button wakes it |
 

@@ -1,0 +1,25 @@
+#!/bin/bash
+# Play this Mac's sound on an M5Stack Chain Captain (Speaker tile) over Wi-Fi. Run it in Terminal; Ctrl+C stops.
+#
+# Captures the BlackHole virtual audio device with ffmpeg and sends the same stream azure3's PipeWire sends:
+# RTP L16 (16-bit big-endian PCM), 48 kHz, mono, small packets, unicast UDP to captain.local:46000.
+# One-time setup (see README.md here): brew install ffmpeg blackhole-2ch, then in Audio MIDI Setup make a
+# Multi-Output Device containing only "BlackHole 2ch" and rename it "Chain Captain"; pick it as the output.
+# CAPTAIN_HOST and CAPTAIN_INPUT override the host name and the capture device.
+set -eu
+HOST=${CAPTAIN_HOST:-captain.local}
+INPUT=${CAPTAIN_INPUT:-BlackHole 2ch}
+
+# ffmpeg: the small build next to this script (build-ffmpeg.sh), else the one on PATH
+D=$(cd "$(dirname "$(readlink "$0" || echo "$0")")" && pwd)
+[ -x "$D/bin/ffmpeg" ] && PATH="$D/bin:$PATH"
+command -v ffmpeg >/dev/null || { echo "ffmpeg missing: run build-ffmpeg.sh here, or brew install ffmpeg" >&2; exit 1; }
+ffmpeg -hide_banner -f avfoundation -list_devices true -i "" 2>&1 | grep -q "$INPUT" ||
+  { echo "audio device '$INPUT' not found: brew install blackhole-2ch, then log out and in (or reboot)" >&2; exit 1; }
+ping -c 1 -t 3 "$HOST" >/dev/null 2>&1 ||
+  { echo "$HOST doesn't answer: open the Speaker tile on the Captain (same Wi-Fi as this Mac)" >&2; exit 1; }
+
+echo "Sending '$INPUT' to $HOST. Set the Mac's sound output to 'Chain Captain'. Ctrl+C to stop."
+# ffmpeg prints the stream's SDP on stdout; not needed.
+exec ffmpeg -hide_banner -loglevel warning -f avfoundation -i ":$INPUT" \
+  -ac 1 -ar 48000 -c:a pcm_s16be -f rtp "rtp://$HOST:46000?pkt_size=1292" >/dev/null

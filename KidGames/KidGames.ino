@@ -1309,7 +1309,31 @@ static void speakerRx(void *) {
   vTaskDelete(nullptr);
 }
 
+// Wi-Fi setup over USB (speaker/set_wifi.py): a line "WIFI <ssid>\t<password>" joins that network and saves it
+// in NVS (WiFi.persistent), so later WiFi.begin() calls find it. Replies WIFI-OK <ip> or WIFI-FAIL.
+static void speakerSerialWifi() {
+  static String line;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r') continue;
+    if (c != '\n') { if (line.length() < 200) line += c; continue; }
+    if (line.startsWith("WIFI ")) {
+      int tab = line.indexOf('\t');
+      String ssid = line.substring(5, tab > 0 ? tab : line.length()), pass = tab > 0 ? line.substring(tab + 1) : "";
+      WiFi.persistent(true);
+      WiFi.disconnect();
+      WiFi.begin(ssid.c_str(), pass.c_str());
+      uint32_t t = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - t < 20000) delay(100);
+      if (WiFi.status() == WL_CONNECTED) Serial.printf("WIFI-OK %s\n", WiFi.localIP().toString().c_str());
+      else Serial.print("WIFI-FAIL\n");
+    }
+    line = "";
+  }
+}
+
 static void runSpeaker() {
+  Serial.begin(115200);
   Preferences prefs;
   prefs.begin("kidgames");
   int vol = prefs.getInt("spk_vol", 160);
@@ -1333,14 +1357,22 @@ static void runSpeaker() {
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
     M5.update();
     if (holdBack()) break;
+    speakerSerialWifi();
     delay(100);
   }
   if (WiFi.status() != WL_CONNECTED) {
-    screen("No Wi-Fi", "Couldn't join the saved network", "hold < + > to go back", TFT_RED);
+    screen("No Wi-Fi", "Plug into a computer and run", "speaker/set_wifi.py", TFT_RED);
+    canvas.setFont(&fonts::Font0); canvas.setTextDatum(bottom_center); canvas.setTextColor((uint32_t)0xB8C4D6);
+    canvas.drawString("hold < + > to go back", W / 2, H - 4);
     canvas.pushSprite(0, 0);
-    while (!holdBack()) { M5.update(); delay(30); }
-    WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
-    prefs.end(); waitRelease(); return;
+    bool back = false;
+    while (WiFi.status() != WL_CONNECTED) {               // wait for set_wifi.py (or give up)
+      M5.update();
+      if (holdBack()) { back = true; break; }
+      speakerSerialWifi();
+      delay(30);
+    }
+    if (back) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); prefs.end(); waitRelease(); return; }
   }
   WiFi.setSleep(false);                                  // no modem sleep: steady packet timing
   esp_wifi_set_ps(WIFI_PS_NONE);
@@ -1366,6 +1398,7 @@ static void runSpeaker() {
   while (true) {
     M5.update();
     if (millis() - spkLastAudio < 5000) lastActivity = millis();   // music playing: don't auto-sleep
+    speakerSerialWifi();
     if (holdBack()) break;
     if (BtnPrev.wasClicked() && !BtnNext.isPressed()) { vol = max(0, vol - 16); M5.Speaker.setVolume(vol); prefs.putInt("spk_vol", vol); }
     if (BtnNext.wasClicked() && !BtnPrev.isPressed()) { vol = min(255, vol + 16); M5.Speaker.setVolume(vol); prefs.putInt("spk_vol", vol); }

@@ -1,0 +1,39 @@
+#!/bin/bash
+# Play this Linux computer's sound on an M5Stack Chain Captain (Speaker tile) over Wi-Fi. Ctrl+C stops.
+#
+# Default: PipeWire's own RTP sender (libpipewire-module-rtp-sink, PipeWire >= 0.3.60) adds a "Chain Captain"
+# sound output while this script runs; pick it in your sound settings (or it is made the default below).
+# Stream: RTP L16 (16-bit big-endian PCM), 48 kHz, mono, unicast UDP to the Captain's port 46000.
+#   --ffmpeg   instead capture the default output's monitor with ffmpeg (PulseAudio or pipewire-pulse) and
+#              send it; your sound keeps playing locally too.
+# CAPTAIN_HOST overrides the host name (default captain.local).
+set -eu
+HOST=${CAPTAIN_HOST:-captain.local}
+MODE=pipewire; [ "${1:-}" = "--ffmpeg" ] && MODE=ffmpeg
+
+# PipeWire's RTP module needs an IP address, so resolve the mDNS name first.
+IP=$(getent ahostsv4 "$HOST" 2>/dev/null | awk 'NR==1{print $1}')
+[ -n "$IP" ] || IP=$(avahi-resolve -4 -n "$HOST" 2>/dev/null | awk '{print $2}')
+[ -n "$IP" ] || { echo "can't find $HOST: open the Speaker tile on the Captain (same Wi-Fi), or set CAPTAIN_HOST=<ip>" >&2; exit 1; }
+echo "Captain at $IP"
+
+if [ $MODE = ffmpeg ]; then
+  command -v ffmpeg >/dev/null || { echo "ffmpeg missing (sudo apt install ffmpeg)" >&2; exit 1; }
+  MON=$(pactl get-default-sink).monitor
+  echo "Sending $MON. Ctrl+C to stop."
+  exec ffmpeg -hide_banner -loglevel warning -f pulse -i "$MON" -ac 1 -ar 48000 -c:a pcm_s16be \
+    -f rtp "rtp://$IP:46000?pkt_size=1292" >/dev/null
+fi
+
+command -v pw-cli >/dev/null || { echo "pw-cli missing: is PipeWire installed? (or use --ffmpeg)" >&2; exit 1; }
+PREV=$(pactl get-default-sink 2>/dev/null || true)
+restore() { [ -n "$PREV" ] && pactl set-default-sink "$PREV" 2>/dev/null; echo; echo "stopped"; }
+trap restore EXIT
+( sleep 2; pactl set-default-sink chain-captain 2>/dev/null && echo "Sound output set to 'Chain Captain'." ) &
+echo "Sending to $IP:46000. Ctrl+C to stop (the previous output comes back)."
+# pw-cli -m keeps the module loaded until it exits.
+pw-cli -m load-module libpipewire-module-rtp-sink "{
+  destination.ip = \"$IP\" destination.port = 46000 net.mtu = 1292
+  sess.media = \"audio\" audio.format = \"S16BE\" audio.rate = 48000 audio.channels = 1 audio.position = [ MONO ]
+  stream.props = { node.name = \"chain-captain\" node.description = \"Chain Captain\" media.class = \"Audio/Sink\" }
+}" >/dev/null
