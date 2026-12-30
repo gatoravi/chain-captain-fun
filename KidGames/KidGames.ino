@@ -1389,7 +1389,7 @@ static void runSpeaker() {
       IPAddress from(spkSender);
       screen(hearing ? "Playing" : "Waiting for sound",
              hearing ? String("from ") + from.toString() : String("captain.local  ") + WiFi.localIP().toString(),
-             String("buffer ") + ((spkW - spkR) * 1000 / SPK_RATE) + " ms   lost " + spkLost + "   gaps " + underruns,
+             String("buf ") + ((spkW - spkR) * 1000 / SPK_RATE) + "ms  lost " + spkLost + "  gaps " + underruns,
              hearing ? (uint32_t)0x7ED957 : (uint32_t)0xFFD23F);
       int bw = W - 60;                                   // volume bar
       canvas.drawRoundRect(30, 140, bw, 16, 6, TFT_WHITE);
