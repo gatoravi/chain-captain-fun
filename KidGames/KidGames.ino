@@ -12,6 +12,10 @@
 #include <vector>
 #include <DevLab_LibHelix.h>   // Helix AAC decoder (Parrot clips); we call its C API directly
 #include <miniz.h>             // the ESP32-S3 ROM's inflate (Parrot cards are zlib-compressed)
+#include <WiFi.h>              // Speaker tile only: Wi-Fi is off everywhere else
+#include <ESPmDNS.h>
+#include <esp_wifi.h>
+#include <lwip/sockets.h>
 
 // M5Unified maps G1->BtnA, G4->BtnB, G5->BtnC on the Chain Captain.
 #define BtnOk   M5.BtnA
@@ -1220,6 +1224,202 @@ static void runParrot() {
   waitRelease();
 }
 
+// ---------- Speaker (Wi-Fi speaker: plays sound sent from a Mac or Linux box) ----------
+// Receives RTP L16 audio (16-bit big-endian PCM, 48 kHz, mono) on UDP port 46000 and answers as
+// captain.local, the stream ~/chain-captain/chain-captain-mac and "Chain Captain.app" send from the Mac (and
+// PipeWire's RTP sink from azure3). Wi-Fi joins the network saved in NVS (WiFi.begin() with no arguments),
+// so no password is in this file. Wi-Fi power saving is off while the tile is open: with it on, the radio
+// naps between beacons and packets arrive up to ~200 ms late, which made the sound choppy. A ~300 ms
+// jitter buffer covers the rest; after an underrun it refills before playing again. With two senders it
+// stays on the one that is playing until that one has been quiet for 1 s.
+// Buttons: < > = volume (saved), hold < + > = back.
+static const int SPK_RATE = 48000, SPK_PORT = 46000;
+static const uint32_t SPK_RING = SPK_RATE * 2;           // 2 s ring buffer (PSRAM)
+static const uint32_t SPK_START = SPK_RATE * 300 / 1000;  // start / restart playing at 300 ms buffered
+static const uint32_t SPK_MAX = SPK_RATE * 700 / 1000;    // above 700 ms (clock drift), skip back to 300 ms
+static const int SPK_CHUNK = 2400;                        // 50 ms per speaker buffer, 2 queued = 100 ms cushion
+                                                          // (a screen redraw takes ~40 ms, longer than 2 x 20 ms)
+static int16_t *spkRing = nullptr;
+static volatile uint32_t spkW = 0, spkR = 0;              // free-running sample counters (written by one side each)
+static volatile bool spkRun = false;
+static volatile uint32_t spkPackets = 0, spkLost = 0, spkLastAudio = 0, spkSender = 0;
+static TaskHandle_t spkTask = nullptr;
+
+static void speakerRx(void *) {
+  int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET; addr.sin_port = htons(SPK_PORT); addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  bind(sock, (sockaddr *)&addr, sizeof addr);
+  timeval tv = {0, 100000};
+  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  int rcvbuf = 32768; setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+  static uint8_t pkt[1500];
+  uint16_t lastSeq = 0; bool haveSeq = false;
+  static int16_t lastPkt[750];                           // previous packet, for loss concealment
+  int lastN = 0;
+  uint32_t lastLoud = 0;                                 // when the current sender last sent non-silence
+  while (spkRun) {
+    sockaddr_in from; socklen_t fl = sizeof from;
+    int n = recvfrom(sock, pkt, sizeof pkt, 0, (sockaddr *)&from, &fl);
+    if (n < 12 || (pkt[0] >> 6) != 2) continue;          // RTP version 2
+    int hdr = 12 + 4 * (pkt[0] & 0x0F);
+    if ((pkt[0] & 0x10) && n >= hdr + 4) hdr += 4 + 4 * ((pkt[hdr + 2] << 8) | pkt[hdr + 3]);
+    if (pkt[0] & 0x20) n -= pkt[n - 1];                  // padding
+    int samples = (n - hdr) / 2;
+    if (samples <= 0) continue;
+    const uint8_t *pl = pkt + hdr;
+    int peak = 0;
+    for (int i = 0; i < samples; i++) { int v = (int16_t)((pl[2 * i] << 8) | pl[2 * i + 1]); peak = max(peak, abs(v)); }
+    uint32_t ip = from.sin_addr.s_addr, now = millis();
+    if (ip != spkSender) {                               // another sender: take over only if the current one is quiet
+      if (spkSender && now - lastLoud < 1000) continue;
+      spkSender = ip; haveSeq = false; lastN = 0;
+    }
+    if (peak > 64) { lastLoud = now; spkLastAudio = now; }
+    uint16_t seq = (pkt[2] << 8) | pkt[3];
+    uint16_t step = haveSeq ? (uint16_t)(seq - lastSeq) : 1;
+    if (haveSeq && (step == 0 || step > 0x8000)) continue;   // duplicate or late (already concealed): drop
+    uint32_t w = spkW;
+    // Lost packets: fill their time with the previous packet's audio, fading out, so the buffer doesn't
+    // drain (a lost packet becomes a short soft patch instead of a rebuffering pause).
+    if (haveSeq && step > 1 && step < 50 && lastN > 0) {
+      int lost = step - 1;
+      spkLost += lost;
+      for (int k = 0; k < lost; k++)
+        for (int i = 0; i < lastN; i++) {
+          if (w - spkR + 1 >= SPK_RING) break;
+          int fade = lastN * (k + 1);                    // 1st copy fades from full, later copies quieter
+          int32_t v = (int32_t)lastPkt[i] * (lastN * (k + 1) - i) / (fade * (k + 1));
+          spkRing[w % SPK_RING] = (int16_t)v; w++;
+        }
+    }
+    lastSeq = seq; haveSeq = true;
+    spkPackets++;
+    if (w - spkR + samples >= SPK_RING) { spkW = w; continue; }   // full (shouldn't happen): drop
+    lastN = min(samples, (int)(sizeof lastPkt / 2));
+    for (int i = 0; i < samples; i++) {
+      int16_t v = (int16_t)((pl[2 * i] << 8) | pl[2 * i + 1]);
+      spkRing[(w + i) % SPK_RING] = v;
+      if (i < lastN) lastPkt[i] = v;
+    }
+    spkW = w + samples;
+  }
+  close(sock);
+  spkTask = nullptr;
+  vTaskDelete(nullptr);
+}
+
+static void runSpeaker() {
+  Preferences prefs;
+  prefs.begin("kidgames");
+  int vol = prefs.getInt("spk_vol", 160);
+  waitRelease();
+  auto screen = [&](const char *title, const String &line1, const String &line2, uint32_t col) {
+    canvas.fillScreen((uint32_t)0x101820);
+    canvas.setTextDatum(top_center); canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.setTextColor(TFT_WHITE);
+    canvas.drawString("Speaker", W / 2, 6);
+    canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(col);
+    canvas.drawString(title, W / 2, 48);
+    canvas.setFont(&fonts::FreeSans9pt7b); canvas.setTextColor((uint32_t)0xB8C4D6);
+    canvas.drawString(line1, W / 2, 78);
+    canvas.drawString(line2, W / 2, 100);
+  };
+  screen("Joining Wi-Fi...", "", "", TFT_YELLOW);
+  canvas.pushSprite(0, 0);
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname("captain");
+  WiFi.begin();                                          // the network saved in NVS
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
+    M5.update();
+    if (holdBack()) break;
+    delay(100);
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    screen("No Wi-Fi", "Couldn't join the saved network", "hold < + > to go back", TFT_RED);
+    canvas.pushSprite(0, 0);
+    while (!holdBack()) { M5.update(); delay(30); }
+    WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+    prefs.end(); waitRelease(); return;
+  }
+  WiFi.setSleep(false);                                  // no modem sleep: steady packet timing
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  MDNS.begin("captain");
+  MDNS.addService("rtp", "udp", SPK_PORT);
+  if (!spkRing) spkRing = (int16_t *)ps_malloc(SPK_RING * 2);
+  spkW = spkR = 0; spkPackets = spkLost = 0; spkSender = 0; spkLastAudio = 0;
+  spkRun = true;
+  xTaskCreatePinnedToCore(speakerRx, "spk_rx", 4096, nullptr, 5, &spkTask, 0);
+  // M5Unified runs the Captain's speaker at 44.1 kHz and resamples anything else; run it at the stream's
+  // 48 kHz instead so the audio reaches the codec untouched (put back on exit for the other apps).
+  M5.Speaker.end();
+  auto spkCfg = M5.Speaker.config();
+  const uint32_t normalRate = spkCfg.sample_rate;
+  spkCfg.sample_rate = SPK_RATE;
+  M5.Speaker.config(spkCfg);
+  M5.Speaker.begin();
+  M5.Speaker.setVolume(vol);
+  static int16_t out[3][SPK_CHUNK];                      // 3 x 4.8 KB, internal RAM (I2S DMA reads it)
+  int outNext = 0;
+  bool playing = false;
+  uint32_t lastDraw = 0, underruns = 0;
+  while (true) {
+    M5.update();
+    if (millis() - spkLastAudio < 5000) lastActivity = millis();   // music playing: don't auto-sleep
+    if (holdBack()) break;
+    if (BtnPrev.wasClicked() && !BtnNext.isPressed()) { vol = max(0, vol - 16); M5.Speaker.setVolume(vol); prefs.putInt("spk_vol", vol); }
+    if (BtnNext.wasClicked() && !BtnPrev.isPressed()) { vol = min(255, vol + 16); M5.Speaker.setVolume(vol); prefs.putInt("spk_vol", vol); }
+    auto feed = [&]() {                                  // keep two 50 ms buffers queued at the speaker
+      uint32_t buffered = spkW - spkR;
+      if (!playing && buffered >= SPK_START) playing = true;
+      if (buffered > SPK_MAX) spkR = spkW - SPK_START;   // sender's clock runs a little fast: catch up
+      while (playing && M5.Speaker.isPlaying(0) < 2) {
+        if (spkW - spkR < (uint32_t)SPK_CHUNK) { playing = false; underruns++; break; }   // ran dry: refill first
+        int16_t *b = out[outNext]; outNext = (outNext + 1) % 3;
+        uint32_t r = spkR;
+        for (int i = 0; i < SPK_CHUNK; i++) b[i] = spkRing[(r + i) % SPK_RING];
+        spkR = r + SPK_CHUNK;
+        M5.Speaker.playRaw(b, SPK_CHUNK, SPK_RATE, false, 1, 0, false);
+      }
+    };
+    feed();
+    if (millis() - lastDraw > 1000) {
+      lastDraw = millis();
+      bool hearing = millis() - spkLastAudio < 1500;
+      IPAddress from(spkSender);
+      screen(hearing ? "Playing" : "Waiting for sound",
+             hearing ? String("from ") + from.toString() : String("captain.local  ") + WiFi.localIP().toString(),
+             String("buffer ") + ((spkW - spkR) * 1000 / SPK_RATE) + " ms   lost " + spkLost + "   gaps " + underruns,
+             hearing ? (uint32_t)0x7ED957 : (uint32_t)0xFFD23F);
+      int bw = W - 60;                                   // volume bar
+      canvas.drawRoundRect(30, 140, bw, 16, 6, TFT_WHITE);
+      canvas.fillRoundRect(32, 142, (bw - 4) * vol / 255, 12, 4, (uint32_t)0x5BB4F0);
+      canvas.setFont(&fonts::Font0); canvas.setTextDatum(top_center); canvas.setTextColor((uint32_t)0xB8C4D6);
+      canvas.drawString(String("volume ") + (vol * 100 / 255) + "%", W / 2, 162);
+      canvas.drawString(String("Wi-Fi ") + WiFi.RSSI() + " dBm", W / 2, 178);
+      canvas.setTextDatum(bottom_center);
+      canvas.drawString("< > volume    hold < + > back", W / 2, H - 4);
+      feed();                                            // top up right before the slow part
+      canvas.pushSprite(0, 0);
+      feed();
+    }
+    delay(2);
+  }
+  spkRun = false;
+  while (spkTask) delay(10);
+  M5.Speaker.stop();
+  M5.Speaker.end();
+  spkCfg.sample_rate = normalRate;
+  M5.Speaker.config(spkCfg);
+  M5.Speaker.begin();
+  M5.Speaker.setVolume(70);
+  MDNS.end();
+  WiFi.disconnect(true);                                 // true = also stop the radio; the saved network stays in NVS
+  WiFi.mode(WIFI_OFF);
+  prefs.end();
+  waitRelease();
+}
+
 // ---------- Sleep (power off now) ----------
 static void runSleep() {
   waitRelease();
@@ -1312,6 +1512,14 @@ static void iconParrot(int x, int y) {
   canvas.drawString("Ciao!", x + 75, y + 18);
 }
 
+static void iconSpeaker(int x, int y) {
+  canvas.fillSmoothRoundRect(x + 6, y + 6, 88, 88, 18, (uint32_t)0x2B2F45);
+  canvas.fillRect(x + 26, y + 40, 14, 20, (uint32_t)0xF5C38B);
+  canvas.fillTriangle(x + 38, y + 40, x + 56, y + 24, x + 56, y + 76, (uint32_t)0xF5C38B);
+  canvas.fillTriangle(x + 38, y + 60, x + 56, y + 76, x + 38, y + 40, (uint32_t)0xF5C38B);
+  for (int r = 0; r < 3; r++) canvas.drawArc(x + 56, y + 50, 14 + r * 9, 12 + r * 9, -50, 50, (uint32_t)0x7ED957);
+}
+
 static void iconSleep(int x, int y) {
   canvas.fillSmoothRoundRect(x + 6, y + 6, 88, 88, 18, (uint32_t)0x0B1030);
   canvas.fillSmoothCircle(x + 50, y + 50, 26, (uint32_t)0xF6E7A1);
@@ -1330,6 +1538,7 @@ static const Game games[] = {
   {"Echo", 0xD3B4EC, iconEcho, runEcho},
   {"Parrot", 0xC9F2B5, iconParrot, runParrot},
   {"TV Remote", 0xB8C4D6, iconTv, runTvRemote},
+  {"Speaker", 0x8FB8E0, iconSpeaker, runSpeaker},
   {"Sleep", 0x9AA6D6, iconSleep, runSleep},
 };
 static const int NGAMES = sizeof games / sizeof games[0];
