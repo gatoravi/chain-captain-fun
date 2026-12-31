@@ -7,7 +7,7 @@ start a sender on the other device, and whatever it plays comes out of the Capta
 |---|---|---|
 | Mac | `mac/` **Chain Captain.app** (menu-bar app) or `mac/chain-captain-mac` (Terminal) | Tested (macOS 13, Intel) |
 | Linux | `linux/chain-captain-linux` (PipeWire's RTP sender, or `--ffmpeg`) | Written, not yet tested |
-| Android TV (onn 4K box) | `android/` **Captain Speaker** app | Installed on the onn (Android TV 14); capture runs, sound test pending |
+| Android TV (onn 4K box) | `android/` **Captain Speaker** app | Tested on the onn (Android TV 14): Tidy TV plays on the Captain; Spotify and The Roku Channel block capture |
 
 ## How it works
 
@@ -81,13 +81,19 @@ cd speaker/android
 ANDROID_SERIAL=<ip>:5555 ./build.sh install  # adb install + grant RECORD_AUDIO + pre-approve capture (PROJECT_MEDIA)
 ```
 
-Open **Captain Speaker** from the TV's apps, check the address (captain.local, or the Captain's IP if the box
-can't resolve .local names), and press **Start**. It captures what other apps play (Android's
-AudioPlaybackCapture) and sends the same RTP stream.
+Open **Captain Speaker** from the TV's apps and press **Start** (the address field can stay `captain.local`).
+It captures what other apps play (Android's AudioPlaybackCapture) and sends the same RTP stream.
 
-- **What works:** apps that allow capture, e.g. SmartTube and most ExoPlayer-based players.
-- **What doesn't:** Netflix, Spotify and the official YouTube app block capture (DRM or their own opt-out), so
-  they send silence.
+- **Finding the Captain:** Android TV 14 can't resolve `.local` names through DNS, so for a `.local` address the
+  app looks up the `_rtp._udp` service the Captain announces (Android's NSD). An IP address works too.
+- **Checking it:** `adb logcat -s CaptainSpeaker` shows every 5 s where it sends, the packet count and the
+  peak level. "peak level 0 (silence)" means the playing app blocks capture.
+
+- **What works:** apps that allow capture: tested with Tidy TV; SmartTube and most ExoPlayer-based players
+  should too.
+- **What doesn't:** Spotify (tested: peak level 0), The Roku Channel, Netflix and the official YouTube app block
+  capture (DRM or their own opt-out), so they send silence. A Roku box itself runs Roku OS, so the app can't
+  run there.
 - **TV sound:** it also keeps playing on the TV itself.
 - **Bluetooth won't work instead:** the Captain's ESP32-S3 has only Bluetooth Low Energy, not the Classic
   Bluetooth (A2DP) that phones and TVs use for speakers. For the same reason the Captain can't be a phone's
